@@ -52,7 +52,12 @@ export function useEscrowDiscovery(relays?: string[], configuredEvents: NostrEve
       return events
         .map(parsePontmoreEscrow)
         .filter((e): e is PontmoreEscrow => e !== null)
-        .sort((a, b) => b.event.created_at - a.event.created_at);
+        .sort((a, b) => {
+          const aContract = a.service?.contract === 'pontmore/escrow-http@1' ? 1 : 0;
+          const bContract = b.service?.contract === 'pontmore/escrow-http@1' ? 1 : 0;
+          if (aContract !== bContract) return bContract - aContract;
+          return b.event.created_at - a.event.created_at;
+        });
     },
     staleTime: Infinity,
     refetchOnMount: false,
@@ -64,10 +69,10 @@ export function useEscrowDiscovery(relays?: string[], configuredEvents: NostrEve
     [escrows],
   );
 
-  /** Escrows that advertise pontmore/escrow-http@1 and pass capability selection. */
+  /** Escrows that can be invoked: contract descriptors first, then legacy schema-only ones. */
   const standaloneEscrows = useMemo(
     () => activeEscrows.filter((e) => {
-      if (!e.signedEvent) return !!e.service?.contract;
+      if (!e.signedEvent) return !!e.service?.schema?.url;
       return evaluateEscrowEvent(e.signedEvent as NostrEvent).ok;
     }),
     [activeEscrows],

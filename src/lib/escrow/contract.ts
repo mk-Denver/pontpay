@@ -44,6 +44,12 @@ export const CLIENT_SUPPORTED_CAPABILITIES: readonly string[] = [
 export const CAPABILITY_ID_PATTERN = /^[a-z0-9]+\/[a-z0-9-]+@[1-9][0-9]*$/;
 export const HEX64_PATTERN = /^[0-9a-f]{64}$/;
 export const HEX128_PATTERN = /^[0-9a-f]{128}$/;
+/** Cashu P2PK keys: 64-hex x-only or 66-hex compressed (02/03). */
+export const CASHU_P2PK_PUBKEY_PATTERN = /^(?:[0-9a-f]{64}|0[23][0-9a-f]{64})$/;
+
+export function isCashuP2pkPubkey(value: string): boolean {
+  return CASHU_P2PK_PUBKEY_PATTERN.test(value);
+}
 
 export const ESCROW_ERROR_CODES = [
   'unauthorized',
@@ -180,6 +186,9 @@ export interface PayoutTargetRequest {
   capability: string;
   target: Record<string, unknown>;
 }
+
+/** Same capability-typed envelope as payout; sets the refund destination. */
+export type RefundTargetRequest = PayoutTargetRequest;
 
 export interface RecoveryResponse {
   coordination_id: string;

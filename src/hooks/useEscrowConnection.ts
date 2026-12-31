@@ -12,9 +12,17 @@ import { useLocalStorage } from '@/hooks/useLocalStorage';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useToast } from '@/hooks/useToast';
 import { EscrowHttpClient, assertInterfaceMatchesDescriptor } from '@/lib/escrow/client';
+import { LegacyEscrowClient, type LegacyCreateEscrowRequest } from '@/lib/escrow/legacyClient';
+import {
+  ESCROW_CONNECTION_KEY,
+  isLegacyConnection,
+  normalizeStoredConnection,
+  type EscrowConnection,
+} from '@/lib/escrow/connection';
 import {
   evaluateEscrowEvent,
   loadEnvConfiguredDescriptorEvents,
+  resolveLegacySchemaEndpoint,
   validateEscrowSchema,
 } from '@/lib/escrow/selection';
 import { verifySignedQuote, quoteCommitmentDigest } from '@/lib/escrow/quote';
@@ -26,31 +34,25 @@ import type {
   PayoutTargetRequest,
   QuoteRequest,
   RecoveryResponse,
+  RefundTargetRequest,
   SignedQuote,
 } from '@/lib/escrow/contract';
 import { satAmount } from '@/lib/escrow/contract';
 import type { PontmoreEscrow } from '@/lib/pontmore';
 import { PONTMORE_SWAP_PROFILE } from '@/lib/pontmore';
+import { isMissingContractOperation } from '@/lib/escrow/fallback';
+import {
+  nip17QuoteEnvelope,
+  resolveAndVerifyAcceptedQuote,
+} from '@/lib/escrow/acceptQuote';
+import type { PontmoreCoordination } from '@/lib/pontmore';
 
-const CONNECTION_KEY = 'pontpay-escrow-connection';
+const CONNECTION_KEY = ESCROW_CONNECTION_KEY;
 const CONFIGURED_KEY = 'pontpay-configured-escrow-events';
 const QUOTE_STORE_KEY = 'pontpay-escrow-quotes';
 
-export interface EscrowConnection {
-  pubkey: string;
-  d: string;
-  escrowType: string;
-  endpoint: string;
-  schemaType: string;
-  schemaUrl: string;
-  contract: string;
-  escrowPubkey: string;
-  requiredCapabilities: string[];
-  optionalCapabilities: string[];
-  networks: string[];
-  descriptorEvent: NostrEvent;
-  connectedAt: number;
-}
+export type { EscrowConnection };
+export { isLegacyConnection };
 
 export interface StoredQuote {
   coordinationHint?: string;
@@ -73,6 +75,10 @@ export function useEscrowConnection() {
   const [connection, setConnection] = useLocalStorage<EscrowConnection | null>(
     CONNECTION_KEY,
     null,
+    {
+      serialize: JSON.stringify,
+      deserialize: (raw) => normalizeStoredConnection(JSON.parse(raw)),
+    },
   );
   const [configuredEvents, setConfiguredEvents] = useLocalStorage<NostrEvent[]>(
     CONFIGURED_KEY,
@@ -86,16 +92,24 @@ export function useEscrowConnection() {
   const readConnection = useCallback((): EscrowConnection | null => {
     try {
       const raw = localStorage.getItem(CONNECTION_KEY);
-      return raw ? JSON.parse(raw) as EscrowConnection : connection;
+      return raw ? normalizeStoredConnection(JSON.parse(raw)) : connection;
     } catch {
       return connection;
     }
   }, [connection]);
 
   const clientFor = useCallback((conn: EscrowConnection | null) => {
-    if (!conn) return null;
+    if (!conn || isLegacyConnection(conn)) return null;
     return new EscrowHttpClient({
       baseUrl: conn.endpoint,
+      signer: user?.signer ?? null,
+    });
+  }, [user]);
+
+  const legacyClientFor = useCallback((conn: EscrowConnection | null) => {
+    if (!conn || !isLegacyConnection(conn)) return null;
+    return new LegacyEscrowClient({
+      endpoint: conn.endpoint,
       signer: user?.signer ?? null,
     });
   }, [user]);
@@ -108,39 +122,62 @@ export function useEscrowConnection() {
       try {
         const descriptorEvent = asNostrEvent(escrow);
         const selection = evaluateEscrowEvent(descriptorEvent);
-        if (!selection.ok || !escrow.service?.base_url || !escrow.service.required_capabilities) {
-          throw new Error(selection.reason ?? 'Descriptor is not selectable for pontmore/escrow-http@1');
+        if (!selection.ok || !escrow.service?.schema?.url) {
+          throw new Error(selection.reason ?? 'Descriptor is not selectable');
         }
 
-        await validateEscrowSchema(escrow.service);
-
-        const probe = new EscrowHttpClient({
-          baseUrl: escrow.service.base_url,
-          signer: user?.signer ?? null,
-        });
-        const live: InterfaceDocument = await probe.getInterface();
-        assertInterfaceMatchesDescriptor(live, {
-          base_url: escrow.service.base_url,
-          required_capabilities: escrow.service.required_capabilities,
-          optional_capabilities: escrow.service.optional_capabilities ?? [],
-          networks: escrow.networks,
-        });
-
-        const conn: EscrowConnection = {
-          pubkey: escrow.event.pubkey,
-          d: escrow.d,
-          escrowType: escrow.escrowType,
-          endpoint: escrow.service.base_url,
-          schemaType: escrow.service.schema.type,
-          schemaUrl: escrow.service.schema.url,
-          contract: escrow.service.contract ?? '',
-          escrowPubkey: live.escrow_pubkey,
-          requiredCapabilities: escrow.service.required_capabilities,
-          optionalCapabilities: escrow.service.optional_capabilities ?? [],
-          networks: escrow.networks,
-          descriptorEvent,
-          connectedAt: Date.now(),
-        };
+        let conn: EscrowConnection;
+        if (selection.kind === 'legacy') {
+          const endpoint = await resolveLegacySchemaEndpoint(escrow.service);
+          conn = {
+            pubkey: escrow.event.pubkey,
+            d: escrow.d,
+            escrowType: escrow.escrowType,
+            endpoint,
+            schemaType: escrow.service.schema.type,
+            schemaUrl: escrow.service.schema.url,
+            mode: 'legacy',
+            contract: '',
+            escrowPubkey: escrow.event.pubkey,
+            requiredCapabilities: [],
+            optionalCapabilities: [],
+            networks: escrow.networks,
+            descriptorEvent,
+            connectedAt: Date.now(),
+          };
+        } else {
+          if (!escrow.service.base_url || !escrow.service.required_capabilities) {
+            throw new Error('Contract descriptor is missing base_url or required capabilities');
+          }
+          await validateEscrowSchema(escrow.service);
+          const probe = new EscrowHttpClient({
+            baseUrl: escrow.service.base_url,
+            signer: user?.signer ?? null,
+          });
+          const live: InterfaceDocument = await probe.getInterface();
+          assertInterfaceMatchesDescriptor(live, {
+            base_url: escrow.service.base_url,
+            required_capabilities: escrow.service.required_capabilities,
+            optional_capabilities: escrow.service.optional_capabilities ?? [],
+            networks: escrow.networks,
+          });
+          conn = {
+            pubkey: escrow.event.pubkey,
+            d: escrow.d,
+            escrowType: escrow.escrowType,
+            endpoint: escrow.service.base_url,
+            schemaType: escrow.service.schema.type,
+            schemaUrl: escrow.service.schema.url,
+            mode: 'contract',
+            contract: escrow.service.contract ?? '',
+            escrowPubkey: live.escrow_pubkey,
+            requiredCapabilities: escrow.service.required_capabilities,
+            optionalCapabilities: escrow.service.optional_capabilities ?? [],
+            networks: escrow.networks,
+            descriptorEvent,
+            connectedAt: Date.now(),
+          };
+        }
         setConnection(conn);
         toast({
           title: connection ? 'Switched escrow' : 'Connected to escrow',
@@ -179,11 +216,22 @@ export function useEscrowConnection() {
 
   const requireClient = useCallback((): EscrowHttpClient => {
     const active = readConnection();
+    if (isLegacyConnection(active)) {
+      throw new Error('This operation requires a pontmore/escrow-http@1 escrow');
+    }
     const activeClient = clientFor(active);
     if (!activeClient) throw new Error('Not connected to an escrow');
     if (!user) throw new Error('Not logged in');
     return activeClient;
   }, [clientFor, readConnection, user]);
+
+  const requireLegacyClient = useCallback((): LegacyEscrowClient => {
+    const active = readConnection();
+    const activeClient = legacyClientFor(active);
+    if (!activeClient) throw new Error('Not connected to a legacy escrow');
+    if (!user) throw new Error('Not logged in');
+    return activeClient;
+  }, [legacyClientFor, readConnection, user]);
 
   const createQuote = useCallback(
     async (params: {
@@ -194,10 +242,13 @@ export function useEscrowConnection() {
     }) => {
       const connection = readConnection();
       if (!connection) throw new Error('Not connected to an escrow');
+      if (isLegacyConnection(connection)) {
+        throw new Error('Legacy escrows do not issue pontmore/escrow-http@1 quotes');
+      }
       const caps = selectCapabilities(
-        connection.requiredCapabilities,
-        connection.optionalCapabilities,
-        connection.networks,
+        connection.requiredCapabilities ?? [],
+        connection.optionalCapabilities ?? [],
+        connection.networks ?? [],
         params.preferredNetwork,
       );
       const request: QuoteRequest = {
@@ -213,7 +264,7 @@ export function useEscrowConnection() {
       await verifySignedQuote({
         envelope: result.envelope,
         request,
-        escrowPubkey: connection.escrowPubkey,
+        escrowPubkey: connection.escrowPubkey ?? connection.pubkey,
       });
       const digest = await quoteCommitmentDigest(result.envelopeBytes);
       const stored: StoredQuote = {
@@ -249,14 +300,55 @@ export function useEscrowConnection() {
   );
 
   const getCoordination = useCallback(
-    (coordinationId: string): Promise<CoordinationStatus> => requireClient().getCoordination(coordinationId),
-    [requireClient],
+    async (coordinationId: string): Promise<CoordinationStatus> => {
+      const active = readConnection();
+      if (isLegacyConnection(active)) {
+        const state = await requireLegacyClient().getCoordinationState(coordinationId);
+        return {
+          coordination_id: coordinationId,
+          profile: typeof state.profile === 'string' ? state.profile : 'pontmore/swap@1',
+          state: typeof state.state === 'string' ? state.state : 'bound',
+          funding: state.state === 'active' ? 'secured' : 'unfunded',
+          payout_set: false,
+          terminal: state.terminal === true,
+          forked: state.forked === true,
+          escrow_pubkey: active?.escrowPubkey ?? active?.pubkey ?? '',
+        };
+      }
+      return requireClient().getCoordination(coordinationId);
+    },
+    [readConnection, requireClient, requireLegacyClient],
   );
 
   const submitAction = useCallback(
-    (coordinationId: string, event: NostrEvent): Promise<CoordinationStatus> =>
-      requireClient().submitAction(coordinationId, event),
-    [requireClient],
+    async (coordinationId: string, event: NostrEvent): Promise<CoordinationStatus> => {
+      if (isLegacyConnection(readConnection())) {
+        await requireLegacyClient().submitCoordinationAction(event);
+        return getCoordination(coordinationId);
+      }
+      return requireClient().submitAction(coordinationId, event);
+    },
+    [getCoordination, readConnection, requireClient, requireLegacyClient],
+  );
+
+  const createEscrow = useCallback(
+    (params: LegacyCreateEscrowRequest) => requireLegacyClient().createEscrow(params),
+    [requireLegacyClient],
+  );
+
+  const getLegacyFundingInstructions = useCallback(
+    (escrowId: string) => requireLegacyClient().getFundingInstructions(escrowId),
+    [requireLegacyClient],
+  );
+
+  const getFundStatus = useCallback(
+    (escrowId: string) => requireLegacyClient().getFundStatus(escrowId),
+    [requireLegacyClient],
+  );
+
+  const submitCoordinationRoot = useCallback(
+    (event: NostrEvent) => requireLegacyClient().submitCoordinationRoot(event),
+    [requireLegacyClient],
   );
 
   const getFundingInstructions = useCallback(
@@ -274,6 +366,48 @@ export function useEscrowConnection() {
   const putPayout = useCallback(
     (coordinationId: string, payout: PayoutTargetRequest) => requireClient().putPayout(coordinationId, payout),
     [requireClient],
+  );
+
+  const getQuote = useCallback(
+    (digest: string) => requireClient().getQuote(digest),
+    [requireClient],
+  );
+
+  const putRefundTarget = useCallback(
+    async (coordinationId: string, refundTarget: RefundTargetRequest) => {
+      try {
+        await requireClient().putRefundTarget(coordinationId, refundTarget);
+        return { used: 'refund-target' as const };
+      } catch (err) {
+        if (!isMissingContractOperation(err)) throw err;
+        // Older contract drafts used PUT payout for every destination.
+        await requireClient().putPayout(coordinationId, refundTarget);
+        return { used: 'payout-fallback' as const };
+      }
+    },
+    [requireClient],
+  );
+
+  const verifyQuoteBeforeAccept = useCallback(
+    async (
+      coord: PontmoreCoordination,
+      messages?: Array<{ payload: { type: string; data: string } }>,
+    ) => {
+      if (!coord.commitments?.quote) return;
+      const active = readConnection();
+      if (!active || isLegacyConnection(active)) return;
+      await resolveAndVerifyAcceptedQuote({
+        coord,
+        escrowPubkey: active.escrowPubkey ?? active.pubkey,
+        advertisedCapabilities: [
+          ...(active.requiredCapabilities ?? []),
+          ...(active.optionalCapabilities ?? []),
+        ],
+        fetchQuote: (digestHex) => requireClient().getQuote(digestHex),
+        nip17EnvelopeBytes: nip17QuoteEnvelope(messages),
+      });
+    },
+    [readConnection, requireClient],
   );
 
   const getRecovery = useCallback(
@@ -300,6 +434,14 @@ export function useEscrowConnection() {
     getFundingInstructions,
     submitFunding,
     putPayout,
+    putRefundTarget,
+    getQuote,
+    verifyQuoteBeforeAccept,
     getRecovery,
+    createEscrow,
+    getLegacyFundingInstructions,
+    getFundStatus,
+    submitCoordinationRoot,
+    isLegacy: isLegacyConnection(connection),
   };
 }

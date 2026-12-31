@@ -18,7 +18,9 @@ import {
   type PayoutTargetRequest,
   type QuoteRequest,
   type RecoveryResponse,
+  type RefundTargetRequest,
   type SignedQuote,
+  HEX64_PATTERN,
 } from '@/lib/escrow/contract';
 import { assertSafeBaseUrl, safeFetchJson } from '@/lib/escrow/fetchSafety';
 import { parseSignedQuote } from '@/lib/escrow/quote';
@@ -213,6 +215,25 @@ export class EscrowHttpClient {
     return { envelope, envelopeBytes: res.text };
   }
 
+  /**
+   * Retrieve the exact signed-quote envelope whose sha256-bytes@1 digest
+   * equals the root commitments.quote value. `{digest}` is the 64 lowercase
+   * hex characters without the `sha256:` prefix.
+   */
+  async getQuote(digest: string): Promise<QuoteResult> {
+    const hex = digest.startsWith('sha256:') ? digest.slice('sha256:'.length) : digest;
+    if (!HEX64_PATTERN.test(hex)) {
+      throw new Error('Quote digest must be 64 lowercase hex characters');
+    }
+    const res = await this.request({
+      method: 'GET',
+      path: `/quotes/${encodeURIComponent(hex)}`,
+      auth: true,
+    });
+    const envelope = parseSignedQuote(res.json);
+    return { envelope, envelopeBytes: res.text };
+  }
+
   async bindCoordination(request: BindRequest): Promise<CoordinationStatus> {
     const res = await this.request({
       method: 'POST',
@@ -264,11 +285,23 @@ export class EscrowHttpClient {
     return asRecord(res.json, 'coordination status') as unknown as CoordinationStatus;
   }
 
+  /** Settlement destination only. Refund destinations use putRefundTarget. */
   async putPayout(coordinationId: string, payout: PayoutTargetRequest): Promise<void> {
     await this.request({
       method: 'PUT',
       path: `/coordinations/${encodeURIComponent(coordinationId)}/payout`,
       body: payout,
+      auth: true,
+      mutating: true,
+      allowEmpty: true,
+    });
+  }
+
+  async putRefundTarget(coordinationId: string, refundTarget: RefundTargetRequest): Promise<void> {
+    await this.request({
+      method: 'PUT',
+      path: `/coordinations/${encodeURIComponent(coordinationId)}/refund-target`,
+      body: refundTarget,
       auth: true,
       mutating: true,
       allowEmpty: true,

@@ -96,6 +96,41 @@ describe('escrow descriptor selection', () => {
     expect(result.reason).toMatch(/required capability/);
   });
 
+  it('accepts a legacy schema-only descriptor', () => {
+    const result = evaluateDescriptorSelection(escrowFromContent({
+      version: 1,
+      escrow_type: 'custodial_escrow',
+      networks: ['lightning'],
+      expires_at: 1780000000,
+      service: {
+        schema: {
+          type: 'openapi',
+          url: 'https://api.staging.example/escrow/openapi.json',
+        },
+      },
+    }), {
+      now,
+      supportedCapabilities: CLIENT_SUPPORTED_CAPABILITIES,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.kind).toBe('legacy');
+  });
+
+  it('still rejects a contract descriptor with an unknown required capability', () => {
+    const descriptor = {
+      ...lightning,
+      service: {
+        ...lightning.service,
+        required_capabilities: [...lightning.service.required_capabilities, 'example/unknown-required@1'],
+      },
+    };
+    const result = evaluateDescriptorSelection(escrowFromContent(descriptor), {
+      now,
+      supportedCapabilities: CLIENT_SUPPORTED_CAPABILITIES,
+    });
+    expect(result.ok).toBe(false);
+  });
+
   it('ignores an unknown optional capability', () => {
     const descriptor = {
       ...lightning,

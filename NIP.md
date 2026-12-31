@@ -81,14 +81,14 @@ nostr.query([{ kinds: [30361], limit: 50 }]);
 
 ### Escrow Connection
 
-When a user connects to a discovered or configured escrow that advertises `pontmore/escrow-http@1`:
+Schema-only PIP-01 descriptors remain valid. PontPay connects to them through a legacy adapter that resolves `service.schema` and calls the previous HTTP operations. When a user connects to a discovered or configured escrow that advertises `pontmore/escrow-http@1`:
 
 1. PontPay validates the descriptor, required capabilities, and fetch-safety of `service.base_url` and `service.schema.url`
 2. Fetches and validates the OpenAPI document (`servers[0].url` must equal `service.base_url`)
 3. Fetches `GET /interface` and rejects a mismatch with the descriptor revision
 4. Stores the connection in localStorage
 5. Authenticates mutating and private reads with NIP-98 (kind 27235)
-6. Calls only the baseline contract operations: quotes, bind, status, actions, funding instructions, funding submit, payout, recovery
+6. Calls the baseline contract operations: quotes, quote retrieval, bind, status, actions, refund target, funding instructions, funding submit, settlement payout, recovery. If an escrow has not implemented `GET /quotes/{digest}` or `PUT .../refund-target` yet, PontPay falls back to the NIP-17 quote envelope and `PUT .../payout`
 
 The generic client lives in `src/lib/escrow/client.ts`. Provider-specific paths such as `/create` or `/release` are not used.
 

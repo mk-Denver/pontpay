@@ -121,7 +121,7 @@ export default function EscrowPage() {
             <div>
               <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">Escrow Discovery</h1>
               <p className="mt-1 text-muted-foreground">
-                Select a PIP-01 descriptor that advertises pontmore/escrow-http@1. Switching takes effect for new coordinations.
+                Contract escrows are preferred. Legacy schema-only descriptors remain selectable and are labeled Legacy. Switching takes effect for new coordinations.
               </p>
             </div>
           </div>
@@ -135,8 +135,10 @@ export default function EscrowPage() {
                 <p className="text-sm font-medium text-green-600">Selected escrow</p>
                 <p className="font-mono text-xs text-muted-foreground">{connection.endpoint}</p>
                 <div className="mt-1 flex flex-wrap gap-1.5">
-                  <Badge variant="secondary" className="text-xs">{connection.contract}</Badge>
-                  {connection.requiredCapabilities.map((cap) => (
+                  <Badge variant="secondary" className="text-xs">
+                    {connection.mode === 'legacy' || !connection.contract ? 'Legacy' : connection.contract}
+                  </Badge>
+                  {(connection.requiredCapabilities ?? []).map((cap) => (
                     <Badge key={cap} variant="outline" className="text-xs">{cap}</Badge>
                   ))}
                 </div>
@@ -233,7 +235,9 @@ export default function EscrowPage() {
                         <div className="flex items-center gap-2">
                           <ShieldCheck className="h-4 w-4 text-muted-foreground" />
                           <p className="font-medium text-sm capitalize">{escrow.escrowType?.replace(/_/g, ' ') || 'Unknown escrow type'}</p>
-                          {selection.ok ? (
+                          {selection.ok && selection.kind === 'legacy' ? (
+                            <Badge variant="secondary" className="text-xs">Legacy</Badge>
+                          ) : selection.ok ? (
                             <Badge className="bg-green-500/10 text-green-600 border-green-500/20 text-xs">
                               <Globe className="mr-1 h-3 w-3" /> escrow-http@1
                             </Badge>

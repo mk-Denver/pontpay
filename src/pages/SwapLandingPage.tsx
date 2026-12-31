@@ -16,7 +16,7 @@
 
 import { useSeoMeta } from '@unhead/react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Zap,
   Store,
@@ -85,6 +85,10 @@ export default function SwapLandingPage() {
     createQuote,
     bindCoordination,
     rememberQuoteForCoordination,
+    createEscrow,
+    getLegacyFundingInstructions,
+    getFundStatus,
+    isLegacy,
   } = useEscrowConnection();
   const { publishCoordinationRoot, useCoordination } = useSwapStateMachine();
   const { sendMessage, hasNip44 } = useSwapMessages();
@@ -94,6 +98,9 @@ export default function SwapLandingPage() {
   const [offer, setOffer] = useState<SwapOffer | null>(null);
   const [escrowDescriptorEventId, setEscrowDescriptorEventId] = useState<string>('');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [legacyEscrowId, setLegacyEscrowId] = useState<string | null>(null);
+  const [fundingInvoice, setFundingInvoice] = useState<string | null>(null);
+  const [escrowState, setEscrowState] = useState<string | null>(null);
 
   // Form state
   const [fiatAmount, setFiatAmount] = useState('');
@@ -103,6 +110,7 @@ export default function SwapLandingPage() {
 
   // Coordination state
   const [coordinationId, setCoordinationId] = useState<string | null>(null);
+  const legacyPublishedRef = useRef(false);
 
   useSeoMeta({
     title: 'Swap — PontPay',
@@ -219,6 +227,86 @@ export default function SwapLandingPage() {
 
   const { data: liveCoord } = useCoordination(coordinationId ?? undefined);
 
+  useEffect(() => {
+    if (step !== 'waiting-escrow' || !legacyEscrowId) return;
+    let cancelled = false;
+    let attempts = 0;
+    const poll = async () => {
+      attempts++;
+      try {
+        const status = await getFundStatus(legacyEscrowId);
+        if (cancelled) return;
+        setEscrowState(status.state);
+        if (status.state === 'active') setStep('publishing');
+        else if (status.state === 'canceled' || status.state === 'refunded') {
+          setStep('error');
+          setStatusMsg(`Escrow ${status.state}. The swap was cancelled.`);
+        } else if (attempts >= 120) {
+          setStep('error');
+          setStatusMsg('Escrow confirmation timed out. Please check your payment and try again.');
+        } else {
+          setTimeout(poll, 5000);
+        }
+      } catch {
+        if (!cancelled && attempts < 120) setTimeout(poll, 10000);
+        else if (!cancelled) {
+          setStep('error');
+          setStatusMsg('Escrow status check failed repeatedly. Please try again.');
+        }
+      }
+    };
+    void poll();
+    return () => { cancelled = true; };
+  }, [step, legacyEscrowId, getFundStatus]);
+
+  useEffect(() => {
+    if (step !== 'publishing' || !legacyEscrowId || !agentPubkey || !offer || !linkParams || !user) return;
+    if (legacyPublishedRef.current) return;
+    legacyPublishedRef.current = true;
+    let cancelled = false;
+    async function publishLegacy() {
+      if (!offer || !linkParams || !user || !agentPubkey) return;
+      try {
+        const bitcoinAmount = deriveBitcoinAmount(fiatAmount, offer.price);
+        const swapType: SwapType = offer.k === 'sell' ? 'buy' : 'sell';
+        const parts = linkParams.escrowCoordinate.split(':');
+        const rootEvent = await publishCoordinationRoot.mutateAsync({
+          swapType,
+          agentPubkey,
+          customerPubkey: user.pubkey,
+          escrowPubkey: parts[1] ?? '',
+          escrowDescriptorId: escrowDescriptorEventId,
+          escrowDescriptorCoordinate: linkParams.escrowCoordinate,
+          resolverPubkey: offer.resolverPubkey || undefined,
+          fiatCurrency: currency,
+          fiatAmount,
+          bitcoinAmount,
+          bitcoinNetwork: offer.layer || 'lightning',
+          paymentChannel: paymentChannel || offer.channels[0] || 'unknown',
+        });
+        if (cancelled) return;
+        setCoordinationId(rootEvent.id);
+        if (hasNip44 && fiatDetails) {
+          await sendMessage.mutateAsync({
+            swapId: rootEvent.id,
+            recipientPubkey: agentPubkey,
+            payloadType: 'bank_details',
+            data: fiatDetails,
+            label: 'Fiat payment details',
+          });
+        }
+        if (!cancelled) setStep('done');
+      } catch (err) {
+        if (!cancelled) {
+          setStep('error');
+          setStatusMsg(err instanceof Error ? err.message : 'Failed to publish coordination.');
+        }
+      }
+    }
+    void publishLegacy();
+    return () => { cancelled = true; };
+  }, [step, legacyEscrowId, agentPubkey, offer, linkParams, user, fiatAmount, currency, paymentChannel, fiatDetails, hasNip44, publishCoordinationRoot, sendMessage, escrowDescriptorEventId]);
+
   // Handle form submit — quote, publish, bind
   const handleSubmit = async () => {
     if (!fiatAmount || !offer || !isEscrowConnected) return;
@@ -237,11 +325,24 @@ export default function SwapLandingPage() {
     }
 
     setStep('creating-escrow');
-    setStatusMsg('Requesting escrow quote…');
+    setStatusMsg(isLegacy ? 'Creating escrow instance…' : 'Requesting escrow quote…');
 
     try {
       const swapType: SwapType = offer.k === 'sell' ? 'buy' : 'sell';
       if (!user || !agentPubkey || !linkParams) throw new Error('Missing swap context');
+
+      if (isLegacy) {
+        const result = await createEscrow({
+          amount_sats: sats,
+          description: `Pontmore ${swapType} ${bitcoinAmount} sats — ${fiatAmount} ${currency}`,
+          funding_model: '1_of_2',
+        });
+        setLegacyEscrowId(result.escrow_id);
+        const funding = await getLegacyFundingInstructions(result.escrow_id);
+        setFundingInvoice(funding.payment_request);
+        setStep('funding');
+        return;
+      }
 
       const quote = await createQuote({
         amountSats: bitcoinAmount,
@@ -484,6 +585,36 @@ export default function SwapLandingPage() {
                 </Button>
               </CardContent>
             </Card>
+          </div>
+        )}
+
+        {step === 'funding' && fundingInvoice && (
+          <Card className="border-orange-500/20">
+            <CardHeader>
+              <CardTitle className="text-lg">Fund the legacy escrow</CardTitle>
+              <CardDescription>Pay this Lightning invoice, then continue.</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <code className="block break-all rounded bg-muted/40 p-3 text-xs">{fundingInvoice}</code>
+              <Button className="w-full" onClick={() => setStep('waiting-escrow')}>I've paid the invoice — continue</Button>
+            </CardContent>
+          </Card>
+        )}
+
+        {step === 'waiting-escrow' && (
+          <Card>
+            <CardContent className="flex flex-col items-center py-12">
+              <Loader2 className="h-8 w-8 animate-spin text-primary" />
+              <p className="mt-4 text-sm font-medium">Waiting for escrow confirmation…</p>
+              {escrowState && <Badge variant="outline" className="mt-4">Escrow state: {escrowState}</Badge>}
+            </CardContent>
+          </Card>
+        )}
+
+        {step === 'publishing' && (
+          <div className="flex flex-col items-center justify-center py-24">
+            <Loader2 className="h-8 w-8 animate-spin text-primary" />
+            <p className="mt-4 text-sm font-medium">Publishing coordination…</p>
           </div>
         )}
 

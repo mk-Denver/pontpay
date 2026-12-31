@@ -38,8 +38,10 @@ export function EscrowCoordinationPanel({ coord }: { coord: PontmoreCoordination
     getFundingInstructions,
     submitFunding,
     putPayout,
+    putRefundTarget,
     getRecovery,
     connection,
+    isLegacy,
   } = useEscrowConnection();
 
   const myPubkey = user?.pubkey ?? '';
@@ -47,13 +49,15 @@ export function EscrowCoordinationPanel({ coord }: { coord: PontmoreCoordination
   const [busy, setBusy] = useState(false);
   const [payoutAddress, setPayoutAddress] = useState('');
   const [payoutInvoice, setPayoutInvoice] = useState('');
+  const [refundAddress, setRefundAddress] = useState('');
+  const [refundSet, setRefundSet] = useState(false);
   const [copied, setCopied] = useState(false);
   const [recoveryNote, setRecoveryNote] = useState<string | null>(null);
 
   const statusQuery = useQuery({
     queryKey: ['escrow-status', coord.coordinationId, connection?.endpoint ?? ''],
     queryFn: () => getCoordination(coord.coordinationId),
-    enabled: isConnected,
+    enabled: isConnected && !isLegacy,
     refetchInterval: 8000,
     retry: false,
   });
@@ -66,15 +70,47 @@ export function EscrowCoordinationPanel({ coord }: { coord: PontmoreCoordination
   if (!isConnected || !connection) {
     return (
       <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-sm text-amber-700">
-        Connect a pontmore/escrow-http@1 escrow to fund, pay out, or recover this coordination.
+        Connect an escrow to fund, pay out, or recover this coordination.
+      </div>
+    );
+  }
+
+  if (isLegacy) {
+    return (
+      <div className="rounded-lg border p-3 text-sm text-muted-foreground">
+        This coordination uses a legacy schema-only escrow. Continue with the coordination actions; funding follows the previous escrow HTTP flow.
       </div>
     );
   }
 
   const canFund = isBitcoinProvider(coord, myPubkey) && ['accepted', 'secured'].includes(coord.state);
+  const canSetRefundTarget = isBitcoinProvider(coord, myPubkey)
+    && ['accepted', 'secured'].includes(coord.state)
+    && !refundSet;
   const canPayout = isBitcoinRecipient(coord, myPubkey) && !status?.payout_set;
   const canRecover = isBitcoinProvider(coord, myPubkey)
     && ['refund_authorized', 'refunded', 'cancelled'].includes(coord.state);
+
+  const advertisedCapabilities = [
+    ...(connection.requiredCapabilities ?? []),
+    ...(connection.optionalCapabilities ?? []),
+  ];
+
+  const buildRefundTarget = (): { capability: string; target: Record<string, unknown> } => {
+    if (advertisedCapabilities.includes(PAYOUT_CASHU_P2PK)
+      && (connection.requiredCapabilities ?? []).includes(FUNDING_CASHU_P2PK)) {
+      const keys = loadOrCreateCashuKeypair();
+      return { capability: PAYOUT_CASHU_P2PK, target: { pubkey: keys.pubkey } };
+    }
+    if (refundAddress && advertisedCapabilities.includes(PAYOUT_LIGHTNING_ADDRESS)) {
+      return { capability: PAYOUT_LIGHTNING_ADDRESS, target: { address: refundAddress } };
+    }
+    if (advertisedCapabilities.includes(PAYOUT_CASHU_P2PK)) {
+      const keys = loadOrCreateCashuKeypair();
+      return { capability: PAYOUT_CASHU_P2PK, target: { pubkey: keys.pubkey } };
+    }
+    throw new Error('Enter a Lightning Address for the refund destination');
+  };
 
   const handleBind = async () => {
     setBusy(true);
@@ -93,9 +129,41 @@ export function EscrowCoordinationPanel({ coord }: { coord: PontmoreCoordination
     }
   };
 
+  const handleSetRefundTarget = async () => {
+    setBusy(true);
+    try {
+      const result = await putRefundTarget(coord.coordinationId, buildRefundTarget());
+      setRefundSet(true);
+      toast({
+        title: result.used === 'payout-fallback'
+          ? 'Refund destination set via payout fallback'
+          : 'Refund target set',
+      });
+    } catch (err) {
+      toast({
+        title: 'Could not set refund target',
+        description: err instanceof Error ? err.message : 'Refund target failed',
+        variant: 'destructive',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleLoadFunding = async () => {
     setBusy(true);
     try {
+      if (isBitcoinProvider(coord, myPubkey) && !refundSet) {
+        try {
+          await putRefundTarget(coord.coordinationId, buildRefundTarget());
+          setRefundSet(true);
+        } catch (err) {
+          // Cashu instructions require a refund target; Lightning may proceed without one.
+          if ((connection.requiredCapabilities ?? []).includes(FUNDING_CASHU_P2PK)) {
+            throw err;
+          }
+        }
+      }
       const env = await getFundingInstructions(coord.coordinationId);
       setInstructions(env);
     } catch (err) {
@@ -142,8 +210,10 @@ export function EscrowCoordinationPanel({ coord }: { coord: PontmoreCoordination
   const handlePayout = async () => {
     setBusy(true);
     try {
-      const advertised = [...connection.requiredCapabilities, ...connection.optionalCapabilities];
-      if (advertised.includes(PAYOUT_CASHU_P2PK) && connection.requiredCapabilities.includes(PAYOUT_CASHU_P2PK)) {
+      const required = connection.requiredCapabilities ?? [];
+      const optional = connection.optionalCapabilities ?? [];
+      const advertised = [...required, ...optional];
+      if (advertised.includes(PAYOUT_CASHU_P2PK) && required.includes(PAYOUT_CASHU_P2PK)) {
         const keys = loadOrCreateCashuKeypair();
         await putPayout(coord.coordinationId, {
           capability: PAYOUT_CASHU_P2PK,
@@ -231,6 +301,31 @@ export function EscrowCoordinationPanel({ coord }: { coord: PontmoreCoordination
         )}
       </div>
 
+      {canSetRefundTarget && (
+        <div className="space-y-2">
+          <p className="text-sm font-medium">Refund destination</p>
+          <p className="text-xs text-muted-foreground">
+            The Bitcoin provider sets this before Cashu funding instructions are issued.
+          </p>
+          {advertisedCapabilities.includes(PAYOUT_LIGHTNING_ADDRESS)
+            && !(connection.requiredCapabilities ?? []).includes(FUNDING_CASHU_P2PK) ? (
+            <div>
+              <Label htmlFor={`refund-${coord.coordinationId}`}>Refund Lightning Address</Label>
+              <Input
+                id={`refund-${coord.coordinationId}`}
+                className="mt-1 font-mono text-sm"
+                value={refundAddress}
+                onChange={(e) => setRefundAddress(e.target.value)}
+                placeholder="you@wallet.example"
+              />
+            </div>
+          ) : null}
+          <Button size="sm" variant="outline" onClick={handleSetRefundTarget} disabled={busy}>
+            Set refund target
+          </Button>
+        </div>
+      )}
+
       {invoice && (
         <div className="space-y-2">
           <p className="text-xs text-muted-foreground">Pay this BOLT11 invoice to fund the escrow. The service observes payment.</p>
@@ -264,8 +359,8 @@ export function EscrowCoordinationPanel({ coord }: { coord: PontmoreCoordination
       {canPayout && (
         <div className="space-y-2">
           <p className="text-sm font-medium">Settlement payout target</p>
-          {connection.requiredCapabilities.includes(PAYOUT_LIGHTNING_ADDRESS)
-            || connection.optionalCapabilities.includes(PAYOUT_LIGHTNING_ADDRESS) ? (
+          {(connection.requiredCapabilities ?? []).includes(PAYOUT_LIGHTNING_ADDRESS)
+            || (connection.optionalCapabilities ?? []).includes(PAYOUT_LIGHTNING_ADDRESS) ? (
             <div>
               <Label htmlFor={`lnaddr-${coord.coordinationId}`}>Lightning Address</Label>
               <Input
@@ -277,8 +372,8 @@ export function EscrowCoordinationPanel({ coord }: { coord: PontmoreCoordination
               />
             </div>
           ) : null}
-          {connection.optionalCapabilities.includes(PAYOUT_BOLT11)
-            || connection.requiredCapabilities.includes(PAYOUT_BOLT11) ? (
+          {(connection.optionalCapabilities ?? []).includes(PAYOUT_BOLT11)
+            || (connection.requiredCapabilities ?? []).includes(PAYOUT_BOLT11) ? (
             <div>
               <Label htmlFor={`bolt11-${coord.coordinationId}`}>BOLT11 payout invoice</Label>
               <Input

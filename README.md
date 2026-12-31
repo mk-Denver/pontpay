@@ -117,11 +117,11 @@ PontPay uses Nostr Wallet Connect (NIP-47) via `@getalby/sdk`:
 
 ## Escrow Discovery
 
-PontPay talks to escrows only through the common contract [`pontmore/escrow-http@1`](https://github.com/mk-Denver/protocol/blob/agent/pip-01-escrow-service-contract-9e95/profiles/escrow-http-v1.md). The same generic client is used for a custodial Lightning escrow and a Cashu escrow. Funding and payout follow advertised capabilities, not `escrow_type`.
+PontPay prefers the common contract [`pontmore/escrow-http@1`](https://github.com/mk-Denver/protocol/blob/agent/pip-01-escrow-service-contract-9e95/profiles/escrow-http-v1.md). Schema-only PIP-01 descriptors remain selectable through a legacy adapter, so existing public-relay escrows keep working. Contract escrows are listed first and labeled `escrow-http@1`; older ones are labeled `Legacy`.
 
 ### Point PontPay at an escrow
 
-An escrow is selectable when its PIP-01 descriptor advertises:
+A contract escrow is selectable when its PIP-01 descriptor advertises:
 
 - `service.contract`: `pontmore/escrow-http@1`
 - `service.base_url`: HTTPS operation prefix with no trailing slash
@@ -144,7 +144,9 @@ export VITE_ESCROW_DESCRIPTOR_EVENTS='[{...signed lightning descriptor...},{...s
 npm run dev
 ```
 
-Unknown **required** capabilities are rejected. Unknown **optional** capabilities are ignored.
+Unknown **required** capabilities are rejected. Unknown **optional** capabilities are ignored. A descriptor that publishes only `service.schema` is still selectable as Legacy and uses the previous create / funding_instructions / fund_status path.
+
+In development, `http://localhost` and `http://127.0.0.1` escrow base URLs are accepted so PontPay can run against a local custodial escrow (`http://localhost:3000/pontmore/escrow-http/v1`) and a local Cashu escrow (`http://127.0.0.1:8787`). Production still requires `https://`.
 
 ### Switching escrows at runtime
 
@@ -159,9 +161,11 @@ Swap initiation now:
 1. Resolve the agent's descriptor and connect the generic client
 2. `POST /quotes` and bind `commitments.quote` on the kind 7300 root
 3. `POST /coordinations` with the signed root and descriptor event
-4. After acceptance, fund by capability (pay BOLT11, or lock and submit a Cashu token)
-5. Settlement recipient sets a payout target by capability
-6. Refunds use `GET .../recovery` (Cashu refund tokens are received into the local wallet)
+4. The accepting participant verifies the quote with `GET /quotes/{digest}` (or the NIP-17 quote envelope if the escrow has not implemented retrieval yet) before `core/accept`
+5. After acceptance, the Bitcoin provider sets `PUT .../refund-target` (Cashu refund key or Lightning refund address). If that path is missing, PontPay falls back to `PUT .../payout`
+6. Fund by capability (pay BOLT11, or lock and submit a Cashu token)
+7. Settlement recipient sets a payout target by capability (`PUT .../payout` is settlement-only)
+8. Refunds use `GET .../recovery` (Cashu refund tokens are received into the local wallet)
 
 Escrow HTTP API calls are authenticated with NIP-98 (kind 27235) — the user's Nostr identity signs each request. Private keys never leave the browser.
 

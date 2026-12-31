@@ -15,7 +15,7 @@ export async function ensureConnectedEscrow(opts: {
     opts.connection
     && opts.connection.pubkey === descriptor.event.pubkey
     && opts.connection.d === descriptor.d
-    && opts.connection.descriptorEvent.id === opts.descriptorEvent.id;
+    && (!opts.connection.descriptorEvent || opts.connection.descriptorEvent.id === opts.descriptorEvent.id);
   if (!already) {
     await opts.connect(descriptor);
   }

@@ -18,9 +18,12 @@ import { assertSafeBaseUrl, assertSafeHttpsUrl, safeFetchJson } from '@/lib/escr
 import type { PontmoreEscrow, PontmoreEscrowService } from '@/lib/pontmore';
 import { isDescriptorSelectable, parsePontmoreEscrow } from '@/lib/pontmore';
 
+export type EscrowSelectionKind = 'contract' | 'legacy';
+
 export interface SelectionResult {
   ok: boolean;
   reason?: string;
+  kind?: EscrowSelectionKind;
 }
 
 export interface ValidatedEscrowSelection {
@@ -45,6 +48,12 @@ const BASELINE_PATHS: Array<{ path: string; method: string }> = [
   { path: '/coordinations/{coordination_id}/funding', method: 'post' },
   { path: '/coordinations/{coordination_id}/payout', method: 'put' },
   { path: '/coordinations/{coordination_id}/recovery', method: 'get' },
+];
+
+/** Added by the latest escrow-http@1 revision. Missing paths fall back at runtime. */
+export const ADDITIVE_CONTRACT_PATHS: Array<{ path: string; method: string }> = [
+  { path: '/quotes/{digest}', method: 'get' },
+  { path: '/coordinations/{coordination_id}/refund-target', method: 'put' },
 ];
 
 function uniqueStrings(values: string[]): boolean {
@@ -97,12 +106,22 @@ export function evaluateDescriptorSelection(
   if (!service?.schema?.url) {
     return { ok: false, reason: 'Descriptor has no service schema' };
   }
-  if (service.schema.type !== 'openapi') {
-    return { ok: false, reason: 'Common-contract descriptors must use an OpenAPI schema' };
+
+  // Schema-only PIP-01 descriptors remain selectable through the legacy adapter.
+  if (!service.contract) {
+    if (service.schema.type !== 'openapi' && service.schema.type !== 'asyncapi') {
+      return { ok: false, reason: `Unsupported schema type: ${service.schema.type}` };
+    }
+    try {
+      assertSafeHttpsUrl(service.schema.url, 'service.schema.url');
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : 'Unsafe service URL' };
+    }
+    return { ok: true, kind: 'legacy' };
   }
 
-  if (!service.contract) {
-    return { ok: false, reason: 'Descriptor does not advertise pontmore/escrow-http@1' };
+  if (service.schema.type !== 'openapi') {
+    return { ok: false, reason: 'Common-contract descriptors must use an OpenAPI schema' };
   }
   if (service.contract !== ESCROW_HTTP_CONTRACT) {
     return { ok: false, reason: `Unsupported contract identifier: ${service.contract}` };
@@ -168,7 +187,7 @@ export function evaluateDescriptorSelection(
     return { ok: false, reason: 'Client wallet support does not cover an advertised funding and payout capability' };
   }
 
-  return { ok: true };
+  return { ok: true, kind: 'contract' };
 }
 
 export function contractTagsFromEvent(event: { tags: string[][] }): string[] {
@@ -210,16 +229,43 @@ function schemaDeclaresContract(schema: Record<string, unknown>): boolean {
   return false;
 }
 
-function schemaHasBaselineOperations(schema: Record<string, unknown>): boolean {
+export function schemaHasOperations(
+  schema: Record<string, unknown>,
+  operations: Array<{ path: string; method: string }>,
+): boolean {
   const paths = schema.paths;
   if (!paths || typeof paths !== 'object') return false;
   const pathMap = paths as Record<string, unknown>;
-  for (const { path, method } of BASELINE_PATHS) {
+  for (const { path, method } of operations) {
     const entry = pathMap[path];
     if (!entry || typeof entry !== 'object') return false;
     if (!(method in (entry as Record<string, unknown>))) return false;
   }
   return true;
+}
+
+function schemaHasBaselineOperations(schema: Record<string, unknown>): boolean {
+  return schemaHasOperations(schema, BASELINE_PATHS);
+}
+
+/** Fetch a legacy schema-only descriptor and resolve its provider endpoint. */
+export async function resolveLegacySchemaEndpoint(
+  service: PontmoreEscrowService,
+): Promise<string> {
+  const fetched = await safeFetchJson(service.schema.url, 'service.schema.url');
+  if (!fetched.json || typeof fetched.json !== 'object') {
+    throw new Error('Schema is not an object');
+  }
+  const schema = fetched.json as Record<string, unknown>;
+  if (service.schema.type === 'openapi') {
+    if (!Array.isArray(schema.servers) || schema.servers.length === 0) {
+      throw new Error('OpenAPI schema has no servers[0].url');
+    }
+    const first = schema.servers[0] as Record<string, unknown>;
+    if (typeof first.url !== 'string') throw new Error('OpenAPI schema has no servers[0].url');
+    return first.url.replace(/\/$/, '');
+  }
+  throw new Error(`Unsupported schema type: ${service.schema.type}`);
 }
 
 /** Fetch and validate the OpenAPI schema advertised by the descriptor. */

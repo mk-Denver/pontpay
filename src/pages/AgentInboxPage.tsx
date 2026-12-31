@@ -381,7 +381,9 @@ function CoordDetailPanel({ coord }: { coord: PontmoreCoordination }) {
   const { user } = useCurrentUser();
   const { publishCoordinationAction } = useSwapStateMachine();
   const { hasNip44 } = useSwapMessages();
-  const { isConnected, submitAction } = useEscrowConnection();
+  const { isConnected, submitAction, verifyQuoteBeforeAccept, isLegacy } = useEscrowConnection();
+  const { useSwapInbox } = useSwapMessages();
+  const { data: inboxMessages } = useSwapInbox(coord.coordinationId);
   const [actionPending, setActionPending] = useState<string | null>(null);
 
   const myPubkey = user?.pubkey ?? '';
@@ -397,6 +399,9 @@ function CoordDetailPanel({ coord }: { coord: PontmoreCoordination }) {
   const handleAction = async (actionId: CoordinationActionId, data?: Record<string, unknown>) => {
     setActionPending(actionId);
     try {
+      if (actionId === 'core/accept' && isConnected && !isLegacy && coord.commitments?.quote) {
+        await verifyQuoteBeforeAccept(coord, inboxMessages);
+      }
       const event = await publishCoordinationAction.mutateAsync({
         coordinationId: coord.coordinationId,
         action: actionId,
@@ -410,6 +415,9 @@ function CoordDetailPanel({ coord }: { coord: PontmoreCoordination }) {
           console.warn('Escrow action submit failed; Nostr publication remains the public record.', err);
         }
       }
+    } catch (err) {
+      console.error('Action failed:', err);
+      alert(err instanceof Error ? err.message : `Failed to publish action: ${actionId}. Please try again.`);
     } finally {
       setActionPending(null);
     }

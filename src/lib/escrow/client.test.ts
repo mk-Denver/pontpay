@@ -64,7 +64,34 @@ describe('EscrowHttpClient', () => {
           signature: 'a'.repeat(128),
         });
       }
+      if (url === `${BASE}/quotes/${'f'.repeat(64)}` && method === 'GET') {
+        expect(init?.headers).toMatchObject({ Authorization: expect.stringMatching(/^Nostr /) });
+        return jsonResponse({
+          quote: {
+            contract: 'pontmore/escrow-http@1',
+            profile: 'pontmore/swap@1',
+            network: 'lightning',
+            amount: { value: '60000', unit: 'sat' },
+            funding_capability: 'pontmore/funding-bolt11@1',
+            payout_capability: 'pontmore/payout-lightning-address@1',
+            gross: { value: '60000', unit: 'sat' },
+            operator_fee: { value: '0', unit: 'sat' },
+            network_fee: { value: '0', unit: 'sat' },
+            payout: { value: '60000', unit: 'sat' },
+            fee_bearer: 'funder',
+            expires_at: 1780000000,
+            direction: 'fiat_to_btc',
+          },
+          pubkey: '3'.repeat(64),
+          signature: 'a'.repeat(128),
+        });
+      }
       if (url === `${BASE}/coordinations/${'c'.repeat(64)}/payout` && method === 'PUT') {
+        return new Response(null, { status: 204 });
+      }
+      if (url === `${BASE}/coordinations/${'c'.repeat(64)}/refund-target` && method === 'PUT') {
+        const body = JSON.parse(String(init?.body)) as { capability: string };
+        expect(body.capability).toBe('pontmore/payout-lightning-address@1');
         return new Response(null, { status: 204 });
       }
       throw new Error(`unexpected ${method} ${url}`);
@@ -83,6 +110,14 @@ describe('EscrowHttpClient', () => {
       direction: 'fiat_to_btc',
     });
     expect(quote.envelope.pubkey).toBe('3'.repeat(64));
+
+    const retrieved = await client.getQuote(`sha256:${'f'.repeat(64)}`);
+    expect(retrieved.envelope.pubkey).toBe('3'.repeat(64));
+
+    await client.putRefundTarget('c'.repeat(64), {
+      capability: 'pontmore/payout-lightning-address@1',
+      target: { address: 'refund@example.com' },
+    });
 
     await client.putPayout('c'.repeat(64), {
       capability: 'pontmore/payout-lightning-address@1',

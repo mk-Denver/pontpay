@@ -14,6 +14,7 @@ import {
 } from '@cashu/cashu-ts';
 import { schnorr } from '@noble/curves/secp256k1.js';
 import { sanitizeUrl } from '@/lib/sanitizeUrl';
+import { isCashuP2pkPubkey } from '@/lib/escrow/contract';
 
 const PROOFS_KEY = 'pontpay-cashu-proofs';
 const KEY_KEY = 'pontpay-cashu-key';
@@ -154,6 +155,9 @@ export async function createLockedFundingToken(opts: {
   refundPubkey: string;
   locktime: number;
 }): Promise<string> {
+  if (!isCashuP2pkPubkey(opts.operatorPubkey) || !isCashuP2pkPubkey(opts.refundPubkey)) {
+    throw new Error('Cashu P2PK keys must be 64-hex x-only or 66-hex compressed');
+  }
   const wallet = await walletFor(opts.mintUrl);
   const proofs = proofsFor(opts.mintUrl);
   const total = proofs.reduce((sum, proof) => sum + Number(proof.amount), 0);

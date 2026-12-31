@@ -14,6 +14,15 @@ const BLOCKED_HOSTS = new Set([
   'metadata.google.internal',
 ]);
 
+function isDevRuntime(): boolean {
+  return import.meta.env.DEV === true;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+}
+
 function ipv4Octets(host: string): number[] | null {
   const parts = host.split('.');
   if (parts.length !== 4) return null;
@@ -47,19 +56,28 @@ function isPrivateOrLocalHost(hostname: string): boolean {
   return false;
 }
 
-/** Validate an https URL is safe to fetch or call. Throws on failure. */
-export function assertSafeHttpsUrl(value: string, label: string): URL {
+/**
+ * Validate a service URL.
+ * Production requires https and a public destination.
+ * Development also accepts http://localhost and other loopback hosts.
+ */
+export function assertSafeServiceUrl(value: string, label: string): URL {
   let url: URL;
   try {
     url = new URL(value);
   } catch {
     throw new Error(`${label} is not a valid URL`);
   }
-  if (url.protocol !== 'https:') {
-    throw new Error(`${label} must use https://`);
-  }
   if (url.username || url.password) {
     throw new Error(`${label} must not include credentials`);
+  }
+
+  const loopback = isLoopbackHost(url.hostname);
+  if (url.protocol === 'http:' && isDevRuntime() && loopback) {
+    return url;
+  }
+  if (url.protocol !== 'https:') {
+    throw new Error(`${label} must use https://`);
   }
   if (isPrivateOrLocalHost(url.hostname)) {
     throw new Error(`${label} must not resolve to a private, loopback, or local destination`);
@@ -67,12 +85,17 @@ export function assertSafeHttpsUrl(value: string, label: string): URL {
   return url;
 }
 
-/** Descriptor base_url: https, no trailing slash, safe destination. */
+/** @deprecated Use assertSafeServiceUrl. Kept for existing call sites. */
+export function assertSafeHttpsUrl(value: string, label: string): URL {
+  return assertSafeServiceUrl(value, label);
+}
+
+/** Descriptor base_url: no trailing slash, safe destination. */
 export function assertSafeBaseUrl(value: string): string {
   if (value.endsWith('/')) {
     throw new Error('service.base_url must not include a trailing slash');
   }
-  assertSafeHttpsUrl(value, 'service.base_url');
+  assertSafeServiceUrl(value, 'service.base_url');
   return value;
 }
 
@@ -90,7 +113,7 @@ export async function safeFetchJson(
   init?: RequestInit,
   fetchImpl: typeof fetch = fetch,
 ): Promise<SafeFetchResult> {
-  let current = assertSafeHttpsUrl(url, label).href;
+  let current = assertSafeServiceUrl(url, label).href;
   let redirects = 0;
 
   while (true) {
@@ -112,7 +135,7 @@ export async function safeFetchJson(
         if (!location) throw new Error(`${label} redirect missing Location`);
         redirects += 1;
         if (redirects > MAX_REDIRECTS) throw new Error(`${label} exceeded redirect limit`);
-        current = assertSafeHttpsUrl(new URL(location, current).href, label).href;
+        current = assertSafeServiceUrl(new URL(location, current).href, label).href;
         continue;
       }
 
