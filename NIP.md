@@ -4,14 +4,14 @@ This document describes how PontPay implements the **Pontmore Protocol** —
 a Nostr-native protocol family for agent identity, capability discovery,
 escrow declaration, and coordination lifecycle management.
 
-**Canonical spec:** https://github.com/mk-Denver/protocol/tree/mk/nip69-offers-swap-v1
+**Canonical spec:** https://github.com/mk-Denver/protocol/tree/agent/pip-01-escrow-service-contract-9e95
 
 ## PIPs Implemented
 
 | PIP | Title | Kind(s) | Status |
 |-----|-------|---------|--------|
 | PIP-00 | Agent Definition | 30360 | Implemented (v2 content schema) |
-| PIP-01 | Escrow Descriptor | 30361 | Implemented (v2 content with `expires_at`) |
+| PIP-01 | Escrow Descriptor | 30361 | Implemented (`pontmore/escrow-http@1` common contract) |
 | PIP-02 | Coordination Event Chains | 7300, 7301 | Implemented (content version 2) |
 | pontmore/swap@1 | Bilateral Fiat/Bitcoin Swap Profile | 38383 (offers) | Implemented (experimental) |
 
@@ -81,17 +81,16 @@ nostr.query([{ kinds: [30361], limit: 50 }]);
 
 ### Escrow Connection
 
-When a user connects to a discovered escrow with a `service.schema` block:
+When a user connects to a discovered or configured escrow that advertises `pontmore/escrow-http@1`:
 
-1. PontPay fetches the referenced OpenAPI/AsyncAPI schema (with safety checks: `https://` only, size limits, timeouts, content-type verification)
-2. Extracts the base endpoint URL from the schema (`servers[0].url`)
-3. Stores the connection (endpoint, schemaType, schemaUrl) in localStorage
-4. Authenticates each HTTP request with NIP-98 (kind 27235) signed by the user's Nostr identity
-5. Calls the escrow's HTTP API operations: `create`, `funding_instructions`, `fund_status`, `release`, `refund`, `cancel`
+1. PontPay validates the descriptor, required capabilities, and fetch-safety of `service.base_url` and `service.schema.url`
+2. Fetches and validates the OpenAPI document (`servers[0].url` must equal `service.base_url`)
+3. Fetches `GET /interface` and rejects a mismatch with the descriptor revision
+4. Stores the connection in localStorage
+5. Authenticates mutating and private reads with NIP-98 (kind 27235)
+6. Calls only the baseline contract operations: quotes, bind, status, actions, funding instructions, funding submit, payout, recovery
 
-The `useEscrowConnection` hook provides the API client. NIP-98 auth events
-are signed client-side via the Nostrify signer and never published — only
-sent as the `Authorization: Nostr <base64>` header.
+The generic client lives in `src/lib/escrow/client.ts`. Provider-specific paths such as `/create` or `/release` are not used.
 
 ## PIP-02: Coordination Event Chains (content version 2)
 

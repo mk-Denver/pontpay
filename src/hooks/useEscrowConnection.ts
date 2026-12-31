@@ -1,34 +1,41 @@
 /**
- * useEscrowConnection — connect to a PIP-01 escrow service and call its
- * HTTP API operations authenticated with NIP-98 (kind 27235).
+ * useEscrowConnection — select a PIP-01 descriptor advertising
+ * pontmore/escrow-http@1 and invoke it through the generic HTTPS client.
  *
- * Implements the pontmore_escrow_http_v1 wire contract:
- *   /create              — open escrow, get enrollment tokens
- *   /funding_instructions — get BOLT11 invoice
- *   /fund_status         — poll funding state (created → active → released)
- *   /release             — release funds to recipient (Lightning Address)
- *   /refund              — refund to funder(s)
- *   /cancel              — cancel unfunded/partially funded escrow
- *   /disputes            — raise a dispute
- *   /coordination/root   — submit PIP-02 root event to escrow
- *   /coordination/action — submit PIP-02 action event to escrow
- *   /coordination/:id    — get coordination state
- *
- * Two-party funding: creator + counterparty, each contributes amount_sats.
- * funding_model: "1_of_2" (one funds) or "2_of_2" (both fund).
- * Payouts only to Lightning Addresses (user@domain.tld).
+ * Switching escrows at runtime replaces the selected descriptor. In-flight
+ * coordinations remain bound to the descriptor revision pinned in their root.
  */
 
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
+import type { NostrEvent } from '@nostrify/nostrify';
 import { useLocalStorage } from '@/hooks/useLocalStorage';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useToast } from '@/hooks/useToast';
-import type { NostrEvent } from '@nostrify/nostrify';
+import { EscrowHttpClient, assertInterfaceMatchesDescriptor } from '@/lib/escrow/client';
+import {
+  evaluateEscrowEvent,
+  loadEnvConfiguredDescriptorEvents,
+  validateEscrowSchema,
+} from '@/lib/escrow/selection';
+import { verifySignedQuote, quoteCommitmentDigest } from '@/lib/escrow/quote';
+import { selectCapabilities } from '@/lib/escrow/capabilities';
+import type {
+  CoordinationStatus,
+  FundingInstructions,
+  InterfaceDocument,
+  PayoutTargetRequest,
+  QuoteRequest,
+  RecoveryResponse,
+  SignedQuote,
+} from '@/lib/escrow/contract';
+import { satAmount } from '@/lib/escrow/contract';
 import type { PontmoreEscrow } from '@/lib/pontmore';
+import { PONTMORE_SWAP_PROFILE } from '@/lib/pontmore';
 
-const NIP98_KIND = 27235;
+const CONNECTION_KEY = 'pontpay-escrow-connection';
+const CONFIGURED_KEY = 'pontpay-configured-escrow-events';
+const QUOTE_STORE_KEY = 'pontpay-escrow-quotes';
 
-/** Persisted escrow connection — resolved from a PIP-01 descriptor. */
 export interface EscrowConnection {
   pubkey: string;
   d: string;
@@ -36,239 +43,119 @@ export interface EscrowConnection {
   endpoint: string;
   schemaType: string;
   schemaUrl: string;
+  contract: string;
+  escrowPubkey: string;
+  requiredCapabilities: string[];
+  optionalCapabilities: string[];
+  networks: string[];
+  descriptorEvent: NostrEvent;
   connectedAt: number;
 }
 
-// ─── API response types (matching the OpenAPI spec) ──────────────
-
-export type FundingModel = '1_of_2' | '2_of_2';
-export type EscrowState =
-  | 'created' | 'partially_funded' | 'active'
-  | 'release_pending' | 'disputed' | 'released'
-  | 'refunded' | 'canceled';
-
-export interface Enrollment {
-  enrollment_token: string;
+export interface StoredQuote {
+  coordinationHint?: string;
+  envelope: SignedQuote;
+  envelopeBytes: string;
+  request: QuoteRequest;
+  digest: string;
 }
 
-export interface CreateEscrowRequest {
-  amount_sats: number;
-  description: string;
-  refund_ln_address?: string;
-  application_pubkey?: string;
-  idempotency_key?: string;
-  funding_model: FundingModel;
-}
-
-export interface CreateEscrowResponse {
-  escrow_id: string;
-  state: 'created';
-  creator_pubkey: string;
-  counterparty_pubkey: string | null;
-  amount_sats: number;
-  platform_fee_sats: number;
-  application_pubkey: string | null;
-  funding_model: FundingModel;
-  funding_threshold: number | null;
-  participant_count: number | null;
-  funding_deadline: string;
-  enrollments: Enrollment[];
-}
-
-export interface JoinResponse {
-  escrow_id: string;
-  state: EscrowState;
-  creator_pubkey: string;
-  counterparty_pubkey: string;
-  amount_sats: number;
-  platform_fee_sats: number;
-  application_pubkey: string | null;
-  funding_model: FundingModel;
-  funding_threshold: number | null;
-  participant_count: number | null;
-}
-
-export interface FundingInstructionsResponse {
-  escrow_id: string;
-  funder_pubkey: string | null;
-  payment_hash: string;
-  payment_request: string;
-  amount_sats: number;
-  funding_model: FundingModel;
-}
-
-export interface FundStatusResponse {
-  escrow_id: string;
-  state: EscrowState;
-  funded: boolean;
-  funding_model: FundingModel;
-  invoice_status: string | null;
-  funded_count: number | null;
-  total_funders: number | null;
-  funding_threshold: number | null;
-  my_funded: boolean | null;
-  funder_status: string | null;
-  application_pubkey: string | null;
-}
-
-export interface SignatureEntry {
-  pubkey: string;
-  signature: string;
-}
-
-export interface ReleaseDecisionRequest {
-  release_decision:
-    | 'mutual_consent'
-    | 'operator_decision'
-    | 'oracle_signature'
-    | 'application_signed_result'
-    | 'threshold_participant_signatures';
-  recipient: string;
-  nonce: string;
-  timestamp: number;
-  result?: Record<string, unknown> | null;
-  threshold?: number | null;
-  oracle_pubkey?: string | null;
-  signatures: SignatureEntry[];
-}
-
-export interface ReleaseResponse {
-  escrow_id: string;
-  state: 'released';
-  recipient: string;
-  payout_sats: number;
-  routing_fee_sats: number;
-  net_payout_sats: number;
-  payout: Record<string, unknown>;
-}
-
-export interface RefundResponse {
-  escrow_id: string;
-  state: 'refunded';
-  recipient: 'creator';
-  refund_sats: number;
-  refunds?: Array<Record<string, unknown>>;
-  payout: Record<string, unknown>;
-}
-
-export interface CancelResponse {
-  escrow_id: string;
-  state: 'canceled';
-  refunds?: Array<Record<string, unknown>>;
-}
-
-export interface DisputeResponse {
-  escrow_id: string;
-  state: 'disputed';
-  dispute_class: string;
-  dispute_opened_by: string;
-  dispute_opened_at: string;
-}
-
-export interface CoordinationStateResponse {
-  coordination_id: string;
-  state: string;
-  terminal: boolean;
-  forked: boolean;
-  profile: string;
-  root_event?: NostrEvent;
-  actions?: Array<Record<string, unknown>>;
-  derived_history?: Array<Record<string, unknown>>;
-  errors?: string[];
-}
-
-export interface CoordinationActionResponse {
-  action_id: string;
-  action_type: string;
-  coordination_id: string;
-  state: string;
-  terminal: boolean;
-  errors?: string[];
-}
-
-// ─── Schema fetch helpers ──────────────────────────────────────────
-
-const MAX_SCHEMA_SIZE = 1_048_576; // 1 MB per the spec
-const SCHEMA_FETCH_TIMEOUT = 10_000;
-
-function resolveOpenApiEndpoint(schema: Record<string, unknown>): string {
-  if (Array.isArray(schema.servers) && schema.servers.length > 0) {
-    const first = schema.servers[0] as Record<string, unknown>;
-    if (typeof first.url === 'string') return first.url;
+function asNostrEvent(escrow: PontmoreEscrow): NostrEvent {
+  if (!escrow.signedEvent) {
+    throw new Error('Descriptor is missing the signed event required to bind a coordination');
   }
-  throw new Error('OpenAPI schema has no servers[0].url');
+  return escrow.signedEvent as NostrEvent;
 }
-
-async function fetchSchemaEndpoint(schemaType: string, schemaUrl: string): Promise<string> {
-  const url = new URL(schemaUrl);
-  if (url.protocol !== 'https:') throw new Error('Schema URL must use https://');
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), SCHEMA_FETCH_TIMEOUT);
-
-  try {
-    const res = await fetch(schemaUrl, { signal: controller.signal });
-    if (!res.ok) throw new Error(`Schema fetch failed: HTTP ${res.status}`);
-
-    const contentType = res.headers.get('content-type') ?? '';
-    if (!contentType.includes('json')) throw new Error(`Schema must be JSON, got ${contentType}`);
-
-    const text = await res.text();
-    if (text.length > MAX_SCHEMA_SIZE) throw new Error(`Schema exceeds ${MAX_SCHEMA_SIZE} byte limit`);
-
-    const schema = JSON.parse(text);
-    if (!schema || typeof schema !== 'object') throw new Error('Invalid schema JSON');
-
-    if (schemaType === 'openapi') return resolveOpenApiEndpoint(schema);
-    throw new Error(`Unsupported schema type: ${schemaType}`);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-// ─── Hook ──────────────────────────────────────────────────────────
 
 export function useEscrowConnection() {
   const { user } = useCurrentUser();
   const { toast } = useToast();
   const [connection, setConnection] = useLocalStorage<EscrowConnection | null>(
-    'pontpay-escrow-connection',
+    CONNECTION_KEY,
     null,
   );
+  const [configuredEvents, setConfiguredEvents] = useLocalStorage<NostrEvent[]>(
+    CONFIGURED_KEY,
+    [],
+  );
+  const [quotes, setQuotes] = useLocalStorage<Record<string, StoredQuote>>(QUOTE_STORE_KEY, {});
   const [isConnecting, setIsConnecting] = useState(false);
 
   const isConnected = !!connection && !!user;
 
+  const readConnection = useCallback((): EscrowConnection | null => {
+    try {
+      const raw = localStorage.getItem(CONNECTION_KEY);
+      return raw ? JSON.parse(raw) as EscrowConnection : connection;
+    } catch {
+      return connection;
+    }
+  }, [connection]);
+
+  const clientFor = useCallback((conn: EscrowConnection | null) => {
+    if (!conn) return null;
+    return new EscrowHttpClient({
+      baseUrl: conn.endpoint,
+      signer: user?.signer ?? null,
+    });
+  }, [user]);
+
+  const envConfiguredEvents = useMemo(() => loadEnvConfiguredDescriptorEvents(), []);
+
   const connect = useCallback(
     async (escrow: PontmoreEscrow) => {
-      const schema = escrow.service?.schema;
-      if (!schema?.url) {
-        toast({ title: 'Cannot connect', description: 'This escrow has no service schema.', variant: 'destructive' });
-        return;
-      }
-
       setIsConnecting(true);
       try {
-        const endpoint = await fetchSchemaEndpoint(schema.type, schema.url);
+        const descriptorEvent = asNostrEvent(escrow);
+        const selection = evaluateEscrowEvent(descriptorEvent);
+        if (!selection.ok || !escrow.service?.base_url || !escrow.service.required_capabilities) {
+          throw new Error(selection.reason ?? 'Descriptor is not selectable for pontmore/escrow-http@1');
+        }
+
+        await validateEscrowSchema(escrow.service);
+
+        const probe = new EscrowHttpClient({
+          baseUrl: escrow.service.base_url,
+          signer: user?.signer ?? null,
+        });
+        const live: InterfaceDocument = await probe.getInterface();
+        assertInterfaceMatchesDescriptor(live, {
+          base_url: escrow.service.base_url,
+          required_capabilities: escrow.service.required_capabilities,
+          optional_capabilities: escrow.service.optional_capabilities ?? [],
+          networks: escrow.networks,
+        });
+
         const conn: EscrowConnection = {
           pubkey: escrow.event.pubkey,
           d: escrow.d,
           escrowType: escrow.escrowType,
-          endpoint,
-          schemaType: schema.type,
-          schemaUrl: schema.url,
+          endpoint: escrow.service.base_url,
+          schemaType: escrow.service.schema.type,
+          schemaUrl: escrow.service.schema.url,
+          contract: escrow.service.contract ?? '',
+          escrowPubkey: live.escrow_pubkey,
+          requiredCapabilities: escrow.service.required_capabilities,
+          optionalCapabilities: escrow.service.optional_capabilities ?? [],
+          networks: escrow.networks,
+          descriptorEvent,
           connectedAt: Date.now(),
         };
         setConnection(conn);
-        toast({ title: 'Connected to escrow', description: endpoint });
+        toast({
+          title: connection ? 'Switched escrow' : 'Connected to escrow',
+          description: conn.endpoint,
+        });
+        return conn;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Schema fetch failed';
+        const msg = err instanceof Error ? err.message : 'Escrow connection failed';
         toast({ title: 'Connection failed', description: msg, variant: 'destructive' });
+        throw err;
       } finally {
         setIsConnecting(false);
       }
     },
-    [setConnection, toast],
+    [connection, setConnection, toast, user],
   );
 
   const disconnect = useCallback(() => {
@@ -276,184 +163,122 @@ export function useEscrowConnection() {
     toast({ title: 'Disconnected from escrow' });
   }, [setConnection, toast]);
 
-  // ─── NIP-98 auth + fetch ───────────────────────────────────────
-
-  const signNip98 = useCallback(
-    async (method: string, url: string, body?: string): Promise<NostrEvent | null> => {
-      if (!user) return null;
-      const tags: string[][] = [['u', url], ['method', method.toUpperCase()]];
-      if (body) {
-        const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
-        const payloadHash = Array.from(new Uint8Array(hash))
-          .map((b) => b.toString(16).padStart(2, '0'))
-          .join('');
-        tags.push(['payload', payloadHash]);
+  const addConfiguredEvent = useCallback(
+    (event: NostrEvent) => {
+      const selection = evaluateEscrowEvent(event);
+      if (!selection.ok) {
+        throw new Error(selection.reason ?? 'Configured descriptor is not selectable');
       }
-      return user.signer.signEvent({
-        kind: NIP98_KIND,
-        content: '',
-        tags,
-        created_at: Math.floor(Date.now() / 1000),
+      setConfiguredEvents((prev) => {
+        const next = prev.filter((e) => !(e.pubkey === event.pubkey && e.tags.find(([n]) => n === 'd')?.[1] === event.tags.find(([n]) => n === 'd')?.[1]));
+        return [event, ...next];
       });
     },
-    [user],
+    [setConfiguredEvents],
   );
 
-  const escrowFetch = useCallback(
-    async <T>(
-      operation: string,
-      body?: Record<string, unknown>,
-      method: string = 'POST',
-    ): Promise<T> => {
+  const requireClient = useCallback((): EscrowHttpClient => {
+    const active = readConnection();
+    const activeClient = clientFor(active);
+    if (!activeClient) throw new Error('Not connected to an escrow');
+    if (!user) throw new Error('Not logged in');
+    return activeClient;
+  }, [clientFor, readConnection, user]);
+
+  const createQuote = useCallback(
+    async (params: {
+      amountSats: string;
+      direction: 'fiat_to_btc' | 'btc_to_fiat';
+      preferredNetwork?: string;
+      termsDigest?: string;
+    }) => {
+      const connection = readConnection();
       if (!connection) throw new Error('Not connected to an escrow');
-      if (!user) throw new Error('Not logged in');
-
-      const url = `${connection.endpoint}/${operation}`;
-      const bodyStr = body ? JSON.stringify(body) : undefined;
-
-      const authEvent = await signNip98(method, url, bodyStr);
-      if (!authEvent) throw new Error('Failed to sign NIP-98 auth event');
-
-      const authHeader = 'Nostr ' + btoa(unescape(encodeURIComponent(JSON.stringify(authEvent))));
-
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 30_000);
-
-      try {
-        const res = await fetch(url, {
-          method,
-          headers: {
-            'Authorization': authHeader,
-            'Content-Type': 'application/json',
-          },
-          body: bodyStr ?? '{}',
-          signal: controller.signal,
-        });
-
-        if (!res.ok) {
-          const text = await res.text();
-          let errorMsg: string;
-          try { errorMsg = JSON.parse(text).error || `Escrow API error ${res.status}`; }
-          catch { errorMsg = `Escrow API error ${res.status}: ${text.slice(0, 200)}`; }
-          throw new Error(errorMsg);
-        }
-        return await res.json() as T;
-      } finally {
-        clearTimeout(timer);
-      }
+      const caps = selectCapabilities(
+        connection.requiredCapabilities,
+        connection.optionalCapabilities,
+        connection.networks,
+        params.preferredNetwork,
+      );
+      const request: QuoteRequest = {
+        profile: PONTMORE_SWAP_PROFILE,
+        network: caps.network,
+        amount: satAmount(params.amountSats),
+        funding_capability: caps.funding,
+        payout_capability: caps.payout,
+        direction: params.direction,
+        terms_digest: params.termsDigest,
+      };
+      const result = await requireClient().createQuote(request);
+      await verifySignedQuote({
+        envelope: result.envelope,
+        request,
+        escrowPubkey: connection.escrowPubkey,
+      });
+      const digest = await quoteCommitmentDigest(result.envelopeBytes);
+      const stored: StoredQuote = {
+        envelope: result.envelope,
+        envelopeBytes: result.envelopeBytes,
+        request,
+        digest,
+      };
+      setQuotes((prev) => ({ ...prev, [digest]: stored }));
+      return stored;
     },
-    [connection, user, signNip98],
+    [readConnection, requireClient, setQuotes],
   );
 
-  /** GET request for coordination state (uses path param, not body). */
-  const escrowGet = useCallback(
-    async <T>(path: string): Promise<T> => {
-      if (!connection) throw new Error('Not connected to an escrow');
-      if (!user) throw new Error('Not logged in');
-
-      const url = `${connection.endpoint}/${path}`;
-      const authEvent = await signNip98('GET', url);
-      if (!authEvent) throw new Error('Failed to sign NIP-98 auth event');
-
-      const authHeader = 'Nostr ' + btoa(unescape(encodeURIComponent(JSON.stringify(authEvent))));
-
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 30_000);
-
-      try {
-        const res = await fetch(url, {
-          method: 'GET',
-          headers: { 'Authorization': authHeader },
-          signal: controller.signal,
-        });
-
-        if (!res.ok) {
-          const text = await res.text();
-          let errorMsg: string;
-          try { errorMsg = JSON.parse(text).error || `Escrow API error ${res.status}`; }
-          catch { errorMsg = `Escrow API error ${res.status}: ${text.slice(0, 200)}`; }
-          throw new Error(errorMsg);
-        }
-        return await res.json() as T;
-      } finally {
-        clearTimeout(timer);
-      }
+  const rememberQuoteForCoordination = useCallback(
+    (coordinationId: string, stored: StoredQuote) => {
+      setQuotes((prev) => ({
+        ...prev,
+        [stored.digest]: { ...stored, coordinationHint: coordinationId },
+        [coordinationId]: { ...stored, coordinationHint: coordinationId },
+      }));
     },
-    [connection, user, signNip98],
+    [setQuotes],
   );
 
-  // ─── Escrow API operations ─────────────────────────────────────
-
-  /** Create a new two-party escrow instance. Returns enrollment tokens. */
-  const createEscrow = useCallback(
-    (params: CreateEscrowRequest) => escrowFetch<CreateEscrowResponse>('create', { ...params }),
-    [escrowFetch],
+  const bindCoordination = useCallback(
+    async (root: NostrEvent, descriptorEvent?: NostrEvent) => {
+      const descriptor = descriptorEvent ?? readConnection()?.descriptorEvent;
+      if (!descriptor) throw new Error('Missing signed descriptor event');
+      return requireClient().bindCoordination({ root, descriptor_event: descriptor });
+    },
+    [readConnection, requireClient],
   );
 
-  /** Join an existing escrow using an enrollment token.
-   *  The `create` endpoint handles both new escrow creation and joining
-   *  via enrollment token, per the pontmore_escrow_http_v1 contract. */
-  const joinEscrow = useCallback(
-    (enrollmentToken: string) =>
-      escrowFetch<JoinResponse>('create', { enrollment_token: enrollmentToken }),
-    [escrowFetch],
+  const getCoordination = useCallback(
+    (coordinationId: string): Promise<CoordinationStatus> => requireClient().getCoordination(coordinationId),
+    [requireClient],
   );
 
-  /** Get funding instructions (BOLT11 invoice) for a funder. */
+  const submitAction = useCallback(
+    (coordinationId: string, event: NostrEvent): Promise<CoordinationStatus> =>
+      requireClient().submitAction(coordinationId, event),
+    [requireClient],
+  );
+
   const getFundingInstructions = useCallback(
-    (escrowId: string) => escrowFetch<FundingInstructionsResponse>('funding_instructions', { escrow_id: escrowId }),
-    [escrowFetch],
+    (coordinationId: string): Promise<FundingInstructions> =>
+      requireClient().getFundingInstructions(coordinationId),
+    [requireClient],
   );
 
-  /** Check the funding status of an escrow. */
-  const getFundStatus = useCallback(
-    (escrowId: string) => escrowFetch<FundStatusResponse>('fund_status', { escrow_id: escrowId }),
-    [escrowFetch],
+  const submitFunding = useCallback(
+    (coordinationId: string, capability: string, material: Record<string, unknown>) =>
+      requireClient().submitFunding(coordinationId, { capability, material }),
+    [requireClient],
   );
 
-  /** Release escrowed funds to the recipient. */
-  const releaseEscrow = useCallback(
-    (escrowId: string, decision: ReleaseDecisionRequest) =>
-      escrowFetch<ReleaseResponse>('release', { escrow_id: escrowId, decision }),
-    [escrowFetch],
+  const putPayout = useCallback(
+    (coordinationId: string, payout: PayoutTargetRequest) => requireClient().putPayout(coordinationId, payout),
+    [requireClient],
   );
 
-  /** Refund escrowed funds to the funder(s). */
-  const refundEscrow = useCallback(
-    (escrowId: string, decision: ReleaseDecisionRequest) =>
-      escrowFetch<RefundResponse>('refund', { escrow_id: escrowId, decision }),
-    [escrowFetch],
-  );
-
-  /** Cancel an unfunded or partially funded escrow. */
-  const cancelEscrow = useCallback(
-    (escrowId: string) => escrowFetch<CancelResponse>('cancel', { escrow_id: escrowId }),
-    [escrowFetch],
-  );
-
-  /** Raise a dispute on an active escrow. */
-  const disputeEscrow = useCallback(
-    (escrowId: string, disputeClass: string, summary?: string) =>
-      escrowFetch<DisputeResponse>('disputes', { escrow_id: escrowId, dispute_class: disputeClass, summary }),
-    [escrowFetch],
-  );
-
-  /** Submit a PIP-02 coordination root event to the escrow service. */
-  const submitCoordinationRoot = useCallback(
-    (event: NostrEvent) => escrowFetch<{ coordination_id: string; state: string; profile: string; valid: boolean }>('coordination/root', { event }),
-    [escrowFetch],
-  );
-
-  /** Submit a PIP-02 coordination action event to the escrow service. */
-  const submitCoordinationAction = useCallback(
-    (event: NostrEvent) => escrowFetch<CoordinationActionResponse>('coordination/action', { event }),
-    [escrowFetch],
-  );
-
-  /** Get the current derived coordination state from the escrow service. */
-  const getCoordinationState = useCallback(
-    (coordinationId: string) => escrowGet<CoordinationStateResponse>(`coordination/${encodeURIComponent(coordinationId)}`),
-    [escrowGet],
+  const getRecovery = useCallback(
+    (coordinationId: string): Promise<RecoveryResponse> => requireClient().getRecovery(coordinationId),
+    [requireClient],
   );
 
   return {
@@ -463,17 +288,18 @@ export function useEscrowConnection() {
     endpoint: connection?.endpoint ?? null,
     connect,
     disconnect,
-    // API operations
-    createEscrow,
-    joinEscrow,
+    configuredEvents,
+    envConfiguredEvents,
+    addConfiguredEvent,
+    quotes,
+    createQuote,
+    rememberQuoteForCoordination,
+    bindCoordination,
+    getCoordination,
+    submitAction,
     getFundingInstructions,
-    getFundStatus,
-    releaseEscrow,
-    refundEscrow,
-    cancelEscrow,
-    disputeEscrow,
-    submitCoordinationRoot,
-    submitCoordinationAction,
-    getCoordinationState,
+    submitFunding,
+    putPayout,
+    getRecovery,
   };
 }

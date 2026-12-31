@@ -97,6 +97,8 @@ export interface PublishRootParams {
   fiatPayBy?: number;
   /** Fiat confirmation deadline (Unix timestamp). Defaults to now + 48h. */
   fiatConfirmBy?: number;
+  /** PIP-02 commitments, including quote when the escrow contract requires it. */
+  commitments?: CoordinationRootContent['commitments'];
 }
 
 /** Input for publishing a coordination action (kind 7301). */
@@ -141,7 +143,7 @@ export function useSwapStateMachine() {
    * The root signer is the proposing participant.
    */
   const publishCoordinationRoot = useMutation({
-    mutationFn: async (params: PublishRootParams): Promise<string> => {
+    mutationFn: async (params: PublishRootParams): Promise<import('@nostrify/nostrify').NostrEvent> => {
       if (!myPubkey) throw new Error('Not logged in');
 
       const now = Math.floor(Date.now() / 1000);
@@ -176,6 +178,7 @@ export function useSwapStateMachine() {
           },
         },
         expires_at: expiresAt,
+        commitments: params.commitments,
       };
 
       // Build participant tags with roles
@@ -220,12 +223,12 @@ export function useSwapStateMachine() {
         rootEventId: event.id,
       });
 
-      return event.id;
+      return event;
     },
-    onSuccess: (coordinationId) => {
+    onSuccess: (event) => {
       toast({
         title: 'Coordination proposed',
-        description: `Coordination ${coordinationId.slice(0, 12)}… is on the Pontmore network.`,
+        description: `Coordination ${event.id.slice(0, 12)}… is on the Pontmore network.`,
       });
       queryClient.invalidateQueries({ queryKey: ['pontmore'] });
     },

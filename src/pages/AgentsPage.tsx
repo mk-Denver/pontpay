@@ -36,7 +36,8 @@ import { useAgents, type AgentWithOffers } from '@/hooks/useAgents';
 import { useAgentRegistration } from '@/hooks/useAgentRegistration';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useAuthor } from '@/hooks/useAuthor';
-import { RelaySelector, useDiscoveryRelays } from '@/components/RelaySelector';
+import { RelaySelector } from '@/components/RelaySelector';
+import { useDiscoveryRelays } from '@/hooks/useDiscoveryRelays';
 import { formatSats, deriveBitcoinAmount, type SwapOffer } from '@/lib/pontmore';
 
 const CURRENCIES = ['USD', 'KES', 'UGX', 'NGN', 'GHS', 'TZS', 'RWF', 'EUR', 'GBP'];

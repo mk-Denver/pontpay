@@ -260,7 +260,31 @@ export default function AgentRegistrationPage() {
                   <Label htmlFor="escrowType">Escrow type</Label>
                   <Select
                     value={input.escrowType}
-                    onValueChange={(v) => handleField('escrowType', v)}
+                    onValueChange={(v) => {
+                      handleField('escrowType', v);
+                      if (v === 'cashu_escrow') {
+                        handleField('escrowNetworks', ['cashu', 'lightning']);
+                        handleField('requiredCapabilities', [
+                          'pontmore/escrow-http@1',
+                          'pontmore/quote@1',
+                          'pontmore/funding-cashu-p2pk@1',
+                          'pontmore/payout-cashu-p2pk@1',
+                        ]);
+                        handleField('optionalCapabilities', [
+                          'pontmore/payout-bolt11@1',
+                          'pontmore/coordination-relay@1',
+                        ]);
+                      } else {
+                        handleField('escrowNetworks', ['lightning']);
+                        handleField('requiredCapabilities', [
+                          'pontmore/escrow-http@1',
+                          'pontmore/quote@1',
+                          'pontmore/funding-bolt11@1',
+                          'pontmore/payout-lightning-address@1',
+                        ]);
+                        handleField('optionalCapabilities', ['pontmore/coordination-relay@1']);
+                      }
+                    }}
                   >
                     <SelectTrigger id="escrowType"><SelectValue /></SelectTrigger>
                     <SelectContent>
@@ -306,32 +330,45 @@ export default function AgentRegistrationPage() {
               <Separator />
 
               <div>
-                <Label htmlFor="schemaUrl">Service schema URL (optional)</Label>
+                <Label htmlFor="serviceBaseUrl">Escrow HTTP base URL</Label>
+                <Input
+                  id="serviceBaseUrl"
+                  className="font-mono text-sm"
+                  placeholder="https://escrow.example/pontmore/escrow-http/v1"
+                  value={input.serviceBaseUrl ?? ''}
+                  onChange={(e) => handleField('serviceBaseUrl', e.target.value)}
+                />
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Advertises pontmore/escrow-http@1. No trailing slash. Clients call this prefix.
+                </p>
+              </div>
+              <div>
+                <Label htmlFor="schemaUrl">Service schema URL</Label>
                 <Input
                   id="schemaUrl"
                   className="font-mono text-sm"
-                  placeholder="https://example.com/escrow-v1.openapi.json"
+                  placeholder="https://escrow.example/pontmore/escrow-http/v1/openapi.json"
                   value={input.serviceSchemaUrl ?? ''}
                   onChange={(e) => handleField('serviceSchemaUrl', e.target.value)}
                 />
-                {input.serviceSchemaUrl && (
-                  <div className="mt-2">
-                    <Select
-                      value={input.serviceSchemaType || 'openapi'}
-                      onValueChange={(v) => handleField('serviceSchemaType', v)}
-                    >
-                      <SelectTrigger className="w-40"><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="openapi">OpenAPI</SelectItem>
-                        <SelectItem value="asyncapi">AsyncAPI</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                )}
-                <p className="mt-1 text-xs text-muted-foreground">
-                  PIP-01: service contains only a schema pointer. The endpoint and
-                  operations are defined by the referenced schema.
-                </p>
+              </div>
+              <div>
+                <Label htmlFor="requiredCaps">Required capabilities (comma-separated)</Label>
+                <Input
+                  id="requiredCaps"
+                  className="font-mono text-xs"
+                  value={(input.requiredCapabilities ?? []).join(',')}
+                  onChange={(e) => handleField('requiredCapabilities', e.target.value.split(',').map((v) => v.trim()).filter(Boolean))}
+                />
+              </div>
+              <div>
+                <Label htmlFor="optionalCaps">Optional capabilities (comma-separated)</Label>
+                <Input
+                  id="optionalCaps"
+                  className="font-mono text-xs"
+                  value={(input.optionalCapabilities ?? []).join(',')}
+                  onChange={(e) => handleField('optionalCapabilities', e.target.value.split(',').map((v) => v.trim()).filter(Boolean))}
+                />
               </div>
             </CardContent>
           </Card>

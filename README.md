@@ -65,7 +65,7 @@ User                    Pontmore Protocol                  Agent
 - **Agent registration** (PIP-00) — publish your agent definition on Nostr (kind 30360) with companion escrow descriptor (kind 30361)
 - **Agent discovery** — browse the decentralized agent directory with search and currency filters
 - **Escrow discovery** (PIP-01) — discover escrow services published on Nostr and connect to them
-- **Escrow connection** — connect to a standalone-sufficient escrow via its HTTP API (NIP-98 auth)
+- **Escrow connection** — invoke any `pontmore/escrow-http@1` escrow through one generic client and switch at runtime
 - **Swap state machine** (PIP-02) — initiate buy/sell swaps as Nostr-native state machines
 - **Swap lifecycle tracking** — immutable transition log, evidence events, and replaceable snapshots
 - **Encrypted private lane** — sensitive payloads (invoices, payout details) sent via NIP-17 Gift Wrap
@@ -73,9 +73,8 @@ User                    Pontmore Protocol                  Agent
 - **Relay selector** — choose which relays to query for agents and escrows (shared, manual refresh)
 
 ### Wallet
-- **NWC Lightning wallet** — connect existing wallets (Alby, Mutiny, Zeus) via Nostr Wallet Connect (NIP-47)
-- **Pay Lightning invoices** — pay directly via NWC
-- **Receive via Lightning** — generate invoices with QR codes
+- **Lightning funding** — pay advertised BOLT11 escrow invoices from an external wallet
+- **Cashu wallet** — receive tokens, mint from Lightning, lock NUT-11 funding tokens, and receive P2PK payouts or refunds
 
 ### General
 - **Nostr identity login** — signup, extension, nsec, or remote signer (NIP-46)
@@ -118,12 +117,51 @@ PontPay uses Nostr Wallet Connect (NIP-47) via `@getalby/sdk`:
 
 ## Escrow Discovery
 
-PontPay discovers escrow services published on Nostr (kind 30361 events). Users can:
+PontPay talks to escrows only through the common contract [`pontmore/escrow-http@1`](https://github.com/mk-Denver/protocol/blob/agent/pip-01-escrow-service-contract-9e95/profiles/escrow-http-v1.md). The same generic client is used for a custodial Lightning escrow and a Cashu escrow. Funding and payout follow advertised capabilities, not `escrow_type`.
 
-1. **Browse escrows** — the Escrows page lists all discovered descriptors, showing which have standalone HTTP service blocks
-2. **Select relays** — a shared relay selector (used by both Agents and Escrows pages) lets users choose which relays to query
-3. **Connect** — clicking Connect on a standalone-sufficient escrow stores the connection in localStorage
-4. **Swap** — once connected, all swap requests use that escrow's HTTP API for custody and settlement
+### Point PontPay at an escrow
+
+An escrow is selectable when its PIP-01 descriptor advertises:
+
+- `service.contract`: `pontmore/escrow-http@1`
+- `service.base_url`: HTTPS operation prefix with no trailing slash
+- `service.auth`: `nip98`
+- `service.required_capabilities` including `pontmore/escrow-http@1`, `pontmore/quote@1`, one funding capability, and one payout capability
+- `service.schema.url`: OpenAPI document whose `servers[0].url` equals `base_url`
+
+**Custodial Lightning escrow** typically requires `pontmore/funding-bolt11@1` and `pontmore/payout-lightning-address@1`.
+
+**Cashu escrow** typically requires `pontmore/funding-cashu-p2pk@1` and `pontmore/payout-cashu-p2pk@1`. PontPay includes a minimal Cashu wallet (receive tokens, mint from Lightning, NUT-11 locks, refund pickup).
+
+Descriptors can come from:
+
+1. **Nostr discovery** — Escrows page, kind 30361, using the shared relay selector
+2. **Configured descriptors** — paste a signed kind 30361 event on the Escrows page, or set `VITE_ESCROW_DESCRIPTOR_EVENTS` to a JSON array of those events
+
+```bash
+# Example: pin both escrows without waiting for relay discovery
+export VITE_ESCROW_DESCRIPTOR_EVENTS='[{...signed lightning descriptor...},{...signed cashu descriptor...}]'
+npm run dev
+```
+
+Unknown **required** capabilities are rejected. Unknown **optional** capabilities are ignored.
+
+### Switching escrows at runtime
+
+1. Open **Escrows**
+2. Click **Connect** or **Switch** on a selectable descriptor
+3. PontPay fetches the schema and `GET /interface`, then stores the selection
+
+Switching changes the escrow used for **new** quotes, binds, funding, and payouts. An in-flight coordination stays bound to the descriptor revision pinned in its PIP-02 root.
+
+Swap initiation now:
+
+1. Resolve the agent's descriptor and connect the generic client
+2. `POST /quotes` and bind `commitments.quote` on the kind 7300 root
+3. `POST /coordinations` with the signed root and descriptor event
+4. After acceptance, fund by capability (pay BOLT11, or lock and submit a Cashu token)
+5. Settlement recipient sets a payout target by capability
+6. Refunds use `GET .../recovery` (Cashu refund tokens are received into the local wallet)
 
 Escrow HTTP API calls are authenticated with NIP-98 (kind 27235) — the user's Nostr identity signs each request. Private keys never leave the browser.
 
