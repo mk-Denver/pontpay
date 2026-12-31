@@ -52,6 +52,8 @@ import {
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useSwapStateMachine } from '@/hooks/useSwapStateMachine';
 import { useSwapMessages, type SwapPayloadType, type SwapMessage } from '@/hooks/useSwapMessages';
+import { useEscrowConnection } from '@/hooks/useEscrowConnection';
+import { EscrowCoordinationPanel } from '@/components/EscrowCoordinationPanel';
 import {
   formatSats,
   TERMINAL_STATES,
@@ -107,6 +109,10 @@ function getCustomerActions(coord: PontmoreCoordination, myPubkey: string): { la
 
   const isTerminal = TERMINAL_STATES.includes(state);
   if (isTerminal || state === 'disputed') return actions;
+
+  if (state === 'proposed' && isAuthorizedSigner('core/accept', myPubkey, coord)) {
+    actions.push({ label: 'Accept', action: 'core/accept', variant: 'default', icon: Check });
+  }
 
   // Customer can always cancel before secure (if they're authorized)
   if (['proposed', 'accepted'].includes(state) && isAuthorizedSigner('core/cancel', myPubkey, coord)) {
@@ -349,6 +355,7 @@ function LiveCoordDetailPanel({ coordinationId, fallbackCoord }: { coordinationI
 function CoordDetailPanel({ coord }: { coord: PontmoreCoordination }) {
   const { user } = useCurrentUser();
   const { publishCoordinationAction } = useSwapStateMachine();
+  const { isConnected, submitAction, verifyQuoteBeforeAccept, isLegacy } = useEscrowConnection();
   const { useSwapInbox, sendMessage, hasNip44 } = useSwapMessages();
   const { data: messages, isLoading: msgLoading } = useSwapInbox(coord.coordinationId);
   const [actionPending, setActionPending] = useState<string | null>(null);
@@ -366,15 +373,25 @@ function CoordDetailPanel({ coord }: { coord: PontmoreCoordination }) {
   const handleAction = async (actionId: CoordinationActionId, data?: Record<string, unknown>) => {
     setActionPending(actionId);
     try {
-      await publishCoordinationAction.mutateAsync({
+      if (actionId === 'core/accept' && isConnected && !isLegacy && coord.commitments?.quote) {
+        await verifyQuoteBeforeAccept(coord, messages);
+      }
+      const event = await publishCoordinationAction.mutateAsync({
         coordinationId: coord.coordinationId,
         action: actionId,
         prevEventId: chainTip,
         data,
       });
+      if (isConnected) {
+        try {
+          await submitAction(coord.coordinationId, event);
+        } catch (err) {
+          console.warn('Escrow action submit failed; Nostr publication remains the public record.', err);
+        }
+      }
     } catch (err) {
       console.error('Action failed:', err);
-      alert(`Failed to publish action: ${actionId}. Please try again.`);
+      alert(err instanceof Error ? err.message : `Failed to publish action: ${actionId}. Please try again.`);
     } finally {
       setActionPending(null);
     }
@@ -502,6 +519,8 @@ function CoordDetailPanel({ coord }: { coord: PontmoreCoordination }) {
         </div>
       )}
 
+      <EscrowCoordinationPanel coord={coord} />
+
       <Separator />
 
       {/* Private messages */}
@@ -577,6 +596,7 @@ function CustomerMessageBubble({ message, isOwn }: { message: SwapMessage; isOwn
     bank_details: 'Payment Instructions',
     payout_confirmation: 'Payout Confirmation',
     payment_proof: 'Payment Proof',
+    escrow_quote: 'Signed escrow quote',
     message: 'Message',
   };
 

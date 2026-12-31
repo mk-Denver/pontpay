@@ -16,14 +16,17 @@ import {
   isDescriptorSelectable,
   type PontmoreEscrow,
 } from '@/lib/pontmore';
+import { evaluateEscrowEvent, loadEnvConfiguredDescriptorEvents } from '@/lib/escrow/selection';
+import type { NostrEvent } from '@nostrify/nostrify';
 
-export function useEscrowDiscovery(relays?: string[]) {
+export function useEscrowDiscovery(relays?: string[], configuredEvents: NostrEvent[] = []) {
   const { nostr } = useNostr();
 
   const relayKey = relays?.slice().sort().join(',') ?? 'pool';
+  const configuredKey = configuredEvents.map((e) => e.id).sort().join(',');
 
   const { data: escrows, ...query } = useQuery<PontmoreEscrow[], Error>({
-    queryKey: ['pontmore', 'escrows', relayKey],
+    queryKey: ['pontmore', 'escrows', relayKey, configuredKey],
     queryFn: async (c) => {
       const target = relays && relays.length > 0
         ? nostr.group(relays)
@@ -34,10 +37,31 @@ export function useEscrowDiscovery(relays?: string[]) {
         { signal: c.signal },
       );
 
+      const configured = [
+        ...configuredEvents,
+        ...loadEnvConfiguredDescriptorEvents(),
+      ];
+      const seen = new Set(events.map((e) => e.id));
+      for (const event of configured) {
+        if (!seen.has(event.id)) {
+          events.push(event);
+          seen.add(event.id);
+        }
+      }
+
       return events
         .map(parsePontmoreEscrow)
         .filter((e): e is PontmoreEscrow => e !== null)
-        .sort((a, b) => b.event.created_at - a.event.created_at);
+        .sort((a, b) => {
+          const aContract = a.signedEvent
+            ? evaluateEscrowEvent(a.signedEvent as NostrEvent).kind === 'contract' ? 1 : 0
+            : 0;
+          const bContract = b.signedEvent
+            ? evaluateEscrowEvent(b.signedEvent as NostrEvent).kind === 'contract' ? 1 : 0
+            : 0;
+          if (aContract !== bContract) return bContract - aContract;
+          return b.event.created_at - a.event.created_at;
+        });
     },
     staleTime: Infinity,
     refetchOnMount: false,
@@ -49,15 +73,33 @@ export function useEscrowDiscovery(relays?: string[]) {
     [escrows],
   );
 
-  /** Escrows that have a service schema block and are still selectable. */
+  /** Escrows that can be invoked: contract descriptors first, then legacy schema-only ones. */
   const standaloneEscrows = useMemo(
-    () => activeEscrows.filter((e) => !!e.service?.schema?.url),
+    () => activeEscrows.filter((e) => {
+      if (!e.signedEvent) return !!e.service?.schema?.url;
+      return evaluateEscrowEvent(e.signedEvent as NostrEvent).ok;
+    }),
+    [activeEscrows],
+  );
+
+  /** Selectable descriptors rejected by contract or capability rules, with reasons. */
+  const rejectedEscrows = useMemo(
+    () => activeEscrows
+      .map((escrow) => {
+        if (!escrow.signedEvent) {
+          return { escrow, reason: 'Descriptor event is missing a signature' };
+        }
+        const result = evaluateEscrowEvent(escrow.signedEvent as NostrEvent);
+        return result.ok ? null : { escrow, reason: result.reason ?? 'Rejected' };
+      })
+      .filter((row): row is { escrow: PontmoreEscrow; reason: string } => row !== null),
     [activeEscrows],
   );
 
   return {
     escrows: escrows ?? [],
     standaloneEscrows,
+    rejectedEscrows,
     activeEscrows,
     ...query,
   };

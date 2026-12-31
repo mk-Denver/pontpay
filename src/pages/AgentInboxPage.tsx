@@ -53,6 +53,8 @@ import { useIncomingSwaps } from '@/hooks/useIncomingSwaps';
 import { useSwapStateMachine } from '@/hooks/useSwapStateMachine';
 import { useSwapMessages, type SwapPayloadType, type SwapMessage } from '@/hooks/useSwapMessages';
 import { useAuthor } from '@/hooks/useAuthor';
+import { useEscrowConnection } from '@/hooks/useEscrowConnection';
+import { EscrowCoordinationPanel } from '@/components/EscrowCoordinationPanel';
 import {
   formatSats,
   TERMINAL_STATES,
@@ -379,6 +381,9 @@ function CoordDetailPanel({ coord }: { coord: PontmoreCoordination }) {
   const { user } = useCurrentUser();
   const { publishCoordinationAction } = useSwapStateMachine();
   const { hasNip44 } = useSwapMessages();
+  const { isConnected, submitAction, verifyQuoteBeforeAccept, isLegacy } = useEscrowConnection();
+  const { useSwapInbox } = useSwapMessages();
+  const { data: inboxMessages } = useSwapInbox(coord.coordinationId);
   const [actionPending, setActionPending] = useState<string | null>(null);
 
   const myPubkey = user?.pubkey ?? '';
@@ -394,12 +399,25 @@ function CoordDetailPanel({ coord }: { coord: PontmoreCoordination }) {
   const handleAction = async (actionId: CoordinationActionId, data?: Record<string, unknown>) => {
     setActionPending(actionId);
     try {
-      await publishCoordinationAction.mutateAsync({
+      if (actionId === 'core/accept' && isConnected && !isLegacy && coord.commitments?.quote) {
+        await verifyQuoteBeforeAccept(coord, inboxMessages);
+      }
+      const event = await publishCoordinationAction.mutateAsync({
         coordinationId: coord.coordinationId,
         action: actionId,
         prevEventId: chainTip,
         data,
       });
+      if (isConnected) {
+        try {
+          await submitAction(coord.coordinationId, event);
+        } catch (err) {
+          console.warn('Escrow action submit failed; Nostr publication remains the public record.', err);
+        }
+      }
+    } catch (err) {
+      console.error('Action failed:', err);
+      alert(err instanceof Error ? err.message : `Failed to publish action: ${actionId}. Please try again.`);
     } finally {
       setActionPending(null);
     }
@@ -510,6 +528,8 @@ function CoordDetailPanel({ coord }: { coord: PontmoreCoordination }) {
           </div>
         </div>
       )}
+
+      <EscrowCoordinationPanel coord={coord} />
 
       <Separator />
 
@@ -639,6 +659,7 @@ function MessageBubble({ message, isOwn }: { message: SwapMessage; isOwn: boolea
     bank_details: 'Payment Instructions',
     payout_confirmation: 'Payout Confirmation',
     payment_proof: 'Payment Proof',
+    escrow_quote: 'Signed escrow quote',
     message: 'Message',
   };
 

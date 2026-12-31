@@ -34,6 +34,7 @@ export type SwapPayloadType =
   | 'bank_details'      // Payout/payment instructions (sell: customer → agent)
   | 'payout_confirmation' // Agent confirms fiat payout sent
   | 'payment_proof'     // Proof of payment (receipt, tx hash, etc.)
+  | 'escrow_quote'      // Exact signed pontmore/escrow-http@1 quote envelope bytes
   | 'message';          // Freeform operational note
 
 /** Structured payload carried inside the encrypted rumor content. */

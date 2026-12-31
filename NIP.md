@@ -4,14 +4,14 @@ This document describes how PontPay implements the **Pontmore Protocol** —
 a Nostr-native protocol family for agent identity, capability discovery,
 escrow declaration, and coordination lifecycle management.
 
-**Canonical spec:** https://github.com/mk-Denver/protocol/tree/mk/nip69-offers-swap-v1
+**Canonical spec:** https://github.com/mk-Denver/protocol/tree/agent/pip-01-escrow-service-contract-9e95
 
 ## PIPs Implemented
 
 | PIP | Title | Kind(s) | Status |
 |-----|-------|---------|--------|
 | PIP-00 | Agent Definition | 30360 | Implemented (v2 content schema) |
-| PIP-01 | Escrow Descriptor | 30361 | Implemented (v2 content with `expires_at`) |
+| PIP-01 | Escrow Descriptor | 30361 | Implemented (`pontmore/escrow-http@1` common contract) |
 | PIP-02 | Coordination Event Chains | 7300, 7301 | Implemented (content version 2) |
 | pontmore/swap@1 | Bilateral Fiat/Bitcoin Swap Profile | 38383 (offers) | Implemented (experimental) |
 
@@ -69,9 +69,9 @@ The kind 30361 content field MUST include:
 | `escrow_type` | string | `custodial_escrow`, `lightning_hold_invoice`, or `cashu_escrow` |
 | `networks` | string[] | Lowercase network identifiers (`lightning`, `bitcoin`, `cashu`) |
 | `expires_at` | number | Unix timestamp after which the descriptor cannot be selected |
-| `service` | object (optional) | `{ schema: { type, url } }` — schema pointer |
+| `service` | object (optional) | `{ schema: { type, url } }` — schema pointer. `service` MUST contain only `schema`. |
 
-Each value in `content.networks` also appears as a `t` tag: `pontmore-network:<network>`.
+Each value in `content.networks` also appears as a `t` tag: `pontmore-network:<network>`. A contract escrow also carries `["t", "pontmore-contract:pontmore/escrow-http@1"]`.
 
 ### Escrow Discovery
 
@@ -81,17 +81,16 @@ nostr.query([{ kinds: [30361], limit: 50 }]);
 
 ### Escrow Connection
 
-When a user connects to a discovered escrow with a `service.schema` block:
+Schema-only PIP-01 descriptors remain valid. PontPay connects to them through a legacy adapter that resolves `service.schema` and calls the previous HTTP operations. When a user connects to a discovered or configured escrow that advertises `pontmore/escrow-http@1`:
 
-1. PontPay fetches the referenced OpenAPI/AsyncAPI schema (with safety checks: `https://` only, size limits, timeouts, content-type verification)
-2. Extracts the base endpoint URL from the schema (`servers[0].url`)
-3. Stores the connection (endpoint, schemaType, schemaUrl) in localStorage
-4. Authenticates each HTTP request with NIP-98 (kind 27235) signed by the user's Nostr identity
-5. Calls the escrow's HTTP API operations: `create`, `funding_instructions`, `fund_status`, `release`, `refund`, `cancel`
+1. PontPay validates the descriptor and fetch-safety of `service.schema.url`. `service` must contain only `schema`, except descriptors saved by the earlier revision of this branch
+2. If the contract tag is present, fetches the OpenAPI document and takes the operation prefix from `servers[0].url`
+3. Fetches `GET /interface` and rejects an unsupported contract, auth method, or required capability. Unknown optional capabilities are ignored
+4. Stores the connection in localStorage
+5. Authenticates mutating and private reads with NIP-98 (kind 27235)
+6. Calls the baseline contract operations: quotes, quote retrieval, bind, status, actions, refund target, funding instructions, funding submit, settlement payout, recovery. If an escrow has not implemented `GET /quotes/{digest}` or `PUT .../refund-target` yet, PontPay falls back to the NIP-17 quote envelope and `PUT .../payout`
 
-The `useEscrowConnection` hook provides the API client. NIP-98 auth events
-are signed client-side via the Nostrify signer and never published — only
-sent as the `Authorization: Nostr <base64>` header.
+The generic client lives in `src/lib/escrow/client.ts`. Provider-specific paths such as `/create` or `/release` are not used.
 
 ## PIP-02: Coordination Event Chains (content version 2)
 

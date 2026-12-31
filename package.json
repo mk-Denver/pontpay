@@ -9,7 +9,9 @@
     "test": "npm i --silent && tsc --noEmit && eslint --cache && vitest run --reporter=dot --silent && vite build -l error && cp dist/index.html dist/404.html && echo 'All tests passed!'"
   },
   "dependencies": {
+    "@cashu/cashu-ts": "^4.15.0",
     "@getalby/sdk": "^8.0.3",
+    "@noble/curves": "^2.5.2",
     "@nostrify/nostrify": "^0.52.2",
     "@nostrify/react": "^0.6.2",
     "@radix-ui/react-toast": "^1.2.1",
@@ -46,6 +48,7 @@
     "@html-eslint/eslint-plugin": "^0.59.0",
     "@html-eslint/parser": "^0.59.0",
     "@tailwindcss/vite": "^4.2.4",
+    "@testing-library/dom": "^10.4.2",
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.2",
     "@types/node": "^24.12.2",

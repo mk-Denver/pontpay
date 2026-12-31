@@ -65,7 +65,7 @@ User                    Pontmore Protocol                  Agent
 - **Agent registration** (PIP-00) — publish your agent definition on Nostr (kind 30360) with companion escrow descriptor (kind 30361)
 - **Agent discovery** — browse the decentralized agent directory with search and currency filters
 - **Escrow discovery** (PIP-01) — discover escrow services published on Nostr and connect to them
-- **Escrow connection** — connect to a standalone-sufficient escrow via its HTTP API (NIP-98 auth)
+- **Escrow connection** — invoke any `pontmore/escrow-http@1` escrow through one generic client and switch at runtime
 - **Swap state machine** (PIP-02) — initiate buy/sell swaps as Nostr-native state machines
 - **Swap lifecycle tracking** — immutable transition log, evidence events, and replaceable snapshots
 - **Encrypted private lane** — sensitive payloads (invoices, payout details) sent via NIP-17 Gift Wrap
@@ -73,9 +73,8 @@ User                    Pontmore Protocol                  Agent
 - **Relay selector** — choose which relays to query for agents and escrows (shared, manual refresh)
 
 ### Wallet
-- **NWC Lightning wallet** — connect existing wallets (Alby, Mutiny, Zeus) via Nostr Wallet Connect (NIP-47)
-- **Pay Lightning invoices** — pay directly via NWC
-- **Receive via Lightning** — generate invoices with QR codes
+- **Lightning funding** — pay advertised BOLT11 escrow invoices from an external wallet
+- **Cashu wallet** — receive tokens, mint from Lightning, lock NUT-11 funding tokens, and receive P2PK payouts or refunds
 
 ### General
 - **Nostr identity login** — signup, extension, nsec, or remote signer (NIP-46)
@@ -118,12 +117,61 @@ PontPay uses Nostr Wallet Connect (NIP-47) via `@getalby/sdk`:
 
 ## Escrow Discovery
 
-PontPay discovers escrow services published on Nostr (kind 30361 events). Users can:
+PontPay prefers the common contract [`pontmore/escrow-http@1`](https://github.com/mk-Denver/protocol/blob/agent/pip-01-escrow-service-contract-9e95/profiles/escrow-http-v1.md). Schema-only PIP-01 descriptors remain selectable through a legacy adapter, so existing public-relay escrows keep working. Contract escrows are listed first and labeled `escrow-http@1`; older ones are labeled `Legacy`.
 
-1. **Browse escrows** — the Escrows page lists all discovered descriptors, showing which have standalone HTTP service blocks
-2. **Select relays** — a shared relay selector (used by both Agents and Escrows pages) lets users choose which relays to query
-3. **Connect** — clicking Connect on a standalone-sufficient escrow stores the connection in localStorage
-4. **Swap** — once connected, all swap requests use that escrow's HTTP API for custody and settlement
+### Point PontPay at an escrow
+
+Descriptor content stays upstream-shaped: `service` contains only `schema`. A contract escrow is detected by the tag:
+
+```text
+["t", "pontmore-contract:pontmore/escrow-http@1"]
+```
+
+PontPay then:
+
+1. Fetches `service.schema.url` (the contract OpenAPI document)
+2. Takes the operation prefix from `servers[0].url`
+3. Calls `GET /interface` and rejects the escrow if `contract`, `auth`, or any required capability is unsupported
+
+Unknown optional capabilities are ignored. No contract tag means Legacy: PontPay uses the published schema through the legacy adapter.
+
+**Custodial Lightning escrow** typically requires `pontmore/funding-bolt11@1` and `pontmore/payout-lightning-address@1`.
+
+**Cashu escrow** typically requires `pontmore/funding-cashu-p2pk@1` and `pontmore/payout-cashu-p2pk@1`. PontPay includes a minimal Cashu wallet (receive tokens, mint from Lightning, NUT-11 locks, refund pickup).
+
+Descriptors can come from:
+
+1. **Nostr discovery** — Escrows page, kind 30361, using the shared relay selector
+2. **Configured descriptors** — paste a signed kind 30361 event on the Escrows page, or set `VITE_ESCROW_DESCRIPTOR_EVENTS` to a JSON array of those events
+
+```bash
+# Example: pin both escrows without waiting for relay discovery
+export VITE_ESCROW_DESCRIPTOR_EVENTS='[{...signed lightning descriptor...},{...signed cashu descriptor...}]'
+npm run dev
+```
+
+A descriptor with no contract tag remains selectable as Legacy and uses the previous create / funding_instructions / fund_status path. Descriptors and selections saved by the earlier revision of this branch, which stored contract fields inside `service`, still load.
+
+In development, `http://localhost` and `http://127.0.0.1` schema and operation URLs are accepted so PontPay can run against a local custodial escrow (`http://localhost:3000/pontmore/escrow-http/v1`) and a local Cashu escrow (`http://127.0.0.1:8787`). Production still requires `https://`.
+
+### Switching escrows at runtime
+
+1. Open **Escrows**
+2. Click **Connect** or **Switch** on a selectable descriptor
+3. For a contract tag, PontPay fetches the schema, reads `servers[0].url`, calls `GET /interface`, then stores the selection. For no tag, it resolves the legacy schema endpoint.
+
+Switching changes the escrow used for **new** quotes, binds, funding, and payouts. An in-flight coordination stays bound to the descriptor revision pinned in its PIP-02 root.
+
+Swap initiation now:
+
+1. Resolve the agent's descriptor and connect the generic client
+2. `POST /quotes` and bind `commitments.quote` on the kind 7300 root
+3. `POST /coordinations` with the signed root and descriptor event
+4. The accepting participant verifies the quote with `GET /quotes/{digest}` (or the NIP-17 quote envelope if the escrow has not implemented retrieval yet) before `core/accept`
+5. After acceptance, the Bitcoin provider sets `PUT .../refund-target` (Cashu refund key or Lightning refund address). If that path is missing, PontPay falls back to `PUT .../payout`
+6. Fund by capability (pay BOLT11, or lock and submit a Cashu token)
+7. Settlement recipient sets a payout target by capability (`PUT .../payout` is settlement-only)
+8. Refunds use `GET .../recovery` (Cashu refund tokens are received into the local wallet)
 
 Escrow HTTP API calls are authenticated with NIP-98 (kind 27235) — the user's Nostr identity signs each request. Private keys never leave the browser.
 

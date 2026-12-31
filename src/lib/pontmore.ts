@@ -77,22 +77,43 @@ export interface PontmoreEscrow {
     kind: number;
     created_at: number;
   };
+  /** Full signed descriptor event, present when the parser received sig/tags/content. */
+  signedEvent?: {
+    id: string;
+    pubkey: string;
+    kind: number;
+    created_at: number;
+    tags: string[][];
+    content: string;
+    sig: string;
+  };
   d: string;
   version: number;
   escrowType: string;
   networks: string[];
   /** Unix timestamp after which the descriptor cannot be selected for a new coordination. */
   expiresAt: number;
-  /** Optional service schema pointer (PIP-01). */
+  /** Optional service block (PIP-01). Content MUST contain only `schema`. */
   service?: PontmoreEscrowService;
+  /** Keys present on `content.service`, used to enforce the schema-only rule. */
+  serviceKeys?: string[];
 }
 
-/** The service block of a PIP-01 escrow descriptor (schema pointer only). */
+/** The service block of a PIP-01 escrow descriptor. */
 export interface PontmoreEscrowService {
   schema: {
     type: string;
     url: string;
   };
+  /**
+   * Previous branch revisions stored contract fields in `service`.
+   * Parsed only so saved descriptors from that revision still load.
+   */
+  contract?: string;
+  base_url?: string;
+  auth?: string;
+  required_capabilities?: string[];
+  optional_capabilities?: string[];
 }
 
 // ─── PIP-02: Coordination Types ──────────────────────────────────
@@ -460,6 +481,7 @@ export function parsePontmoreEscrow(event: {
   content: string;
   created_at: number;
   tags: string[][];
+  sig?: string;
 }): PontmoreEscrow | null {
   if (event.kind !== PONTMORE_ESCROW_KIND) return null;
 
@@ -471,6 +493,7 @@ export function parsePontmoreEscrow(event: {
   let networks: string[] = [];
   let expiresAt = 0;
   let service: PontmoreEscrowService | undefined;
+  let serviceKeys: string[] | undefined;
 
   try {
     const c = JSON.parse(event.content);
@@ -482,11 +505,22 @@ export function parsePontmoreEscrow(event: {
 
       if (c.service && typeof c.service === 'object' && c.service.schema) {
         const s = c.service.schema;
+        const svc = c.service as Record<string, unknown>;
+        serviceKeys = Object.keys(svc);
         service = {
           schema: {
             type: typeof s.type === 'string' ? s.type : '',
             url: typeof s.url === 'string' ? s.url : '',
           },
+          contract: typeof svc.contract === 'string' ? svc.contract : undefined,
+          base_url: typeof svc.base_url === 'string' ? svc.base_url : undefined,
+          auth: typeof svc.auth === 'string' ? svc.auth : undefined,
+          required_capabilities: Array.isArray(svc.required_capabilities)
+            ? svc.required_capabilities.filter((v: unknown): v is string => typeof v === 'string')
+            : undefined,
+          optional_capabilities: Array.isArray(svc.optional_capabilities)
+            ? svc.optional_capabilities.filter((v: unknown): v is string => typeof v === 'string')
+            : undefined,
         };
       }
     }
@@ -508,12 +542,24 @@ export function parsePontmoreEscrow(event: {
       kind: event.kind,
       created_at: event.created_at,
     },
+    signedEvent: event.sig
+      ? {
+          id: event.id,
+          pubkey: event.pubkey,
+          kind: event.kind,
+          created_at: event.created_at,
+          tags: event.tags,
+          content: event.content,
+          sig: event.sig,
+        }
+      : undefined,
     d: getTag('d') ?? 'default',
     version,
     escrowType,
     networks,
     expiresAt,
     service,
+    serviceKeys,
   };
 }
 

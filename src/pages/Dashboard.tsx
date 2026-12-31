@@ -33,6 +33,7 @@ import { useAgents } from '@/hooks/useAgents';
 import { useSwapStateMachine } from '@/hooks/useSwapStateMachine';
 import { useSwapMessages } from '@/hooks/useSwapMessages';
 import { useEscrowConnection } from '@/hooks/useEscrowConnection';
+import { ensureConnectedEscrow, quoteCommitments } from '@/lib/escrow/initiateSwap';
 import { useNostr } from '@nostrify/react';
 import {
   formatSats,
@@ -252,7 +253,16 @@ function SwapForm({ swapType, preselectedAgent }: { swapType: SwapType; preselec
   const { agents, isLoading, refetch, isFetching } = useAgents();
   const { publishCoordinationRoot } = useSwapStateMachine();
   const { sendMessage, hasNip44 } = useSwapMessages();
-  const { isConnected: isEscrowConnected, connection: escrowConn, createEscrow } = useEscrowConnection();
+  const {
+    isConnected: isEscrowConnected,
+    connection: escrowConn,
+    connect,
+    createQuote,
+    bindCoordination,
+    rememberQuoteForCoordination,
+    createEscrow,
+    isLegacy,
+  } = useEscrowConnection();
   const [selectedAgentPubkey, setSelectedAgentPubkey] = useState(preselectedAgent ?? '');
   const [fiatAmount, setFiatAmount] = useState('');
   const [currency, setCurrency] = useState('KES');
@@ -323,38 +333,88 @@ function SwapForm({ swapType, preselectedAgent }: { swapType: SwapType; preselec
         return;
       }
 
-      // 2. Optionally create an escrow instance via the HTTP API
-      let escrowFailMsg: string | null = null;
-      if (isEscrowConnected) {
-        try {
-          setStatusMsg('Creating escrow instance…');
-          await createEscrow({ amount_sats: parseInt(bitcoinAmount, 10), description: `PontPay ${isBuy ? 'buy' : 'sell'} ${bitcoinAmount} sats`, funding_model: '1_of_2' });
-        } catch (err) {
-          console.warn('Escrow HTTP API failed (non-fatal):', err);
-          escrowFailMsg = 'Escrow instance creation failed — proceeding with coordination.';
-        }
-      }
-
-      // 3. Publish the coordination root (kind 7300)
-      setStatusMsg('Publishing coordination root…');
-      const coordinationId = await publishCoordinationRoot.mutateAsync({
-        swapType,
-        agentPubkey: selectedAgentPubkey,
-        customerPubkey: myPubkey,
-        escrowPubkey,
-        escrowDescriptorId: descriptorEvent.id,
-        escrowDescriptorCoordinate: escrowCoord,
-        resolverPubkey: matchingOffer.resolverPubkey || undefined,
-        fiatCurrency: currency,
-        fiatAmount,
-        bitcoinAmount,
-        bitcoinNetwork: matchingOffer.layer || 'lightning',
-        paymentChannel: paymentChannel || matchingOffer.channels[0] || 'unknown',
+      const connected = await ensureConnectedEscrow({
+        descriptorEvent,
+        connection: escrowConn,
+        connect,
       });
 
-      // 4. Send fiat payment details to the agent via NIP-17
+      let coordinationId: string;
+      let quoteBytes: string | null = null;
+      if (!connected.service?.contract) {
+        let escrowFailMsg: string | null = null;
+        try {
+          setStatusMsg('Creating legacy escrow instance…');
+          await createEscrow({
+            amount_sats: parseInt(bitcoinAmount, 10),
+            description: `PontPay ${isBuy ? 'buy' : 'sell'} ${bitcoinAmount} sats`,
+            funding_model: '1_of_2',
+          });
+        } catch (err) {
+          console.warn('Legacy escrow HTTP API failed (non-fatal):', err);
+          escrowFailMsg = 'Legacy escrow instance creation failed — proceeding with coordination.';
+        }
+        setStatusMsg('Publishing coordination root…');
+        const rootEvent = await publishCoordinationRoot.mutateAsync({
+          swapType,
+          agentPubkey: selectedAgentPubkey,
+          customerPubkey: myPubkey,
+          escrowPubkey,
+          escrowDescriptorId: descriptorEvent.id,
+          escrowDescriptorCoordinate: escrowCoord,
+          resolverPubkey: matchingOffer.resolverPubkey || undefined,
+          fiatCurrency: currency,
+          fiatAmount,
+          bitcoinAmount,
+          bitcoinNetwork: matchingOffer.layer || 'lightning',
+          paymentChannel: paymentChannel || matchingOffer.channels[0] || 'unknown',
+        });
+        coordinationId = rootEvent.id;
+        if (escrowFailMsg) setStatusMsg(escrowFailMsg);
+      } else {
+        setStatusMsg('Requesting escrow quote…');
+        const quote = await createQuote({
+          amountSats: bitcoinAmount,
+          direction: isBuy ? 'fiat_to_btc' : 'btc_to_fiat',
+          preferredNetwork: matchingOffer.layer || descriptor.networks[0],
+        });
+        quoteBytes = quote.envelopeBytes;
+
+        setStatusMsg('Publishing coordination root…');
+        const rootEvent = await publishCoordinationRoot.mutateAsync({
+          swapType,
+          agentPubkey: selectedAgentPubkey,
+          customerPubkey: myPubkey,
+          escrowPubkey: quote.envelope.pubkey,
+          escrowDescriptorId: descriptorEvent.id,
+          escrowDescriptorCoordinate: escrowCoord,
+          resolverPubkey: matchingOffer.resolverPubkey || undefined,
+          fiatCurrency: currency,
+          fiatAmount,
+          bitcoinAmount,
+          bitcoinNetwork: matchingOffer.layer || 'lightning',
+          paymentChannel: paymentChannel || matchingOffer.channels[0] || 'unknown',
+          commitments: quoteCommitments(quote),
+        });
+        coordinationId = rootEvent.id;
+
+        setStatusMsg('Binding coordination to escrow…');
+        await bindCoordination(rootEvent, descriptorEvent);
+        rememberQuoteForCoordination(coordinationId, quote);
+      }
+
+      // 4. Send fiat payment details and the signed quote via NIP-17
       if (hasNip44 && coordinationId) {
-        setStatusMsg('Sending fiat payment details to agent…');
+        setStatusMsg('Sending private swap payloads to agent…');
+        if (quoteBytes) {
+          await sendMessage.mutateAsync({
+            swapId: coordinationId,
+            recipientPubkey: selectedAgentPubkey,
+            payloadType: 'escrow_quote',
+            data: quoteBytes,
+            label: 'Signed escrow quote',
+          });
+        }
         if (payoutDetails) {
           await sendMessage.mutateAsync({
             swapId: coordinationId, recipientPubkey: selectedAgentPubkey, payloadType: 'bank_details',
@@ -367,9 +427,9 @@ function SwapForm({ swapType, preselectedAgent }: { swapType: SwapType; preselec
             payloadType: 'message', data: memo, label: 'Note',
           });
         }
-        setStatusMsg(`${isBuy ? 'Buy' : 'Sell'} coordination proposed! The escrow will handle the BTC payout. The agent will accept and process your swap.${escrowFailMsg ? ' ' + escrowFailMsg : ''}`);
+        setStatusMsg(`${isBuy ? 'Buy' : 'Sell'} coordination proposed and bound to the selected escrow.`);
       } else {
-        setStatusMsg(`Coordination root published.${escrowFailMsg ? ' ' + escrowFailMsg : ''}`);
+        setStatusMsg('Coordination root published and bound to the escrow.');
       }
     } catch (err) {
       console.error('Swap submission failed:', err);
@@ -387,17 +447,17 @@ function SwapForm({ swapType, preselectedAgent }: { swapType: SwapType; preselec
         <div className="flex items-center gap-3 rounded-lg border border-blue-500/30 bg-blue-500/5 p-3">
           <Shield className="h-4 w-4 text-blue-600" />
           <div className="flex-1 text-sm">
-            <p className="font-medium text-blue-600">Escrow active</p>
-            <p className="text-xs text-muted-foreground">{escrowConn.endpoint} · {escrowConn.escrowType?.replace(/_/g, ' ')}</p>
+            <p className="font-medium text-blue-600">Escrow selected</p>
+            <p className="text-xs text-muted-foreground">{escrowConn.endpoint} · {isLegacy ? 'Legacy' : escrowConn.contract}</p>
           </div>
-          <Link to="/escrows"><Button variant="outline" size="sm">Change</Button></Link>
+          <Link to="/escrows"><Button variant="outline" size="sm">Switch</Button></Link>
         </div>
       ) : (
         <div className="flex items-start gap-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-4">
           <Info className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
           <div className="text-sm">
-            <p className="font-medium text-amber-600">Escrow recommended</p>
-            <p className="text-muted-foreground">Connecting an escrow service enables Lightning funding. You can still propose a coordination without it. <Link to="/escrows" className="font-medium text-foreground underline">Browse escrows</Link>.</p>
+            <p className="font-medium text-amber-600">Escrow required</p>
+            <p className="text-muted-foreground">Swaps use the agent PIP-01 descriptor. Contract escrows are preferred; legacy schema-only escrows remain available. <Link to="/escrows" className="font-medium text-foreground underline">Choose or switch escrow</Link>.</p>
           </div>
         </div>
       )}

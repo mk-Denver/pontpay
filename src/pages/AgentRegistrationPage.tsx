@@ -260,7 +260,31 @@ export default function AgentRegistrationPage() {
                   <Label htmlFor="escrowType">Escrow type</Label>
                   <Select
                     value={input.escrowType}
-                    onValueChange={(v) => handleField('escrowType', v)}
+                    onValueChange={(v) => {
+                      handleField('escrowType', v);
+                      if (v === 'cashu_escrow') {
+                        handleField('escrowNetworks', ['cashu', 'lightning']);
+                        handleField('requiredCapabilities', [
+                          'pontmore/escrow-http@1',
+                          'pontmore/quote@1',
+                          'pontmore/funding-cashu-p2pk@1',
+                          'pontmore/payout-cashu-p2pk@1',
+                        ]);
+                        handleField('optionalCapabilities', [
+                          'pontmore/payout-bolt11@1',
+                          'pontmore/coordination-relay@1',
+                        ]);
+                      } else {
+                        handleField('escrowNetworks', ['lightning']);
+                        handleField('requiredCapabilities', [
+                          'pontmore/escrow-http@1',
+                          'pontmore/quote@1',
+                          'pontmore/funding-bolt11@1',
+                          'pontmore/payout-lightning-address@1',
+                        ]);
+                        handleField('optionalCapabilities', ['pontmore/coordination-relay@1']);
+                      }
+                    }}
                   >
                     <SelectTrigger id="escrowType"><SelectValue /></SelectTrigger>
                     <SelectContent>
@@ -306,33 +330,26 @@ export default function AgentRegistrationPage() {
               <Separator />
 
               <div>
-                <Label htmlFor="schemaUrl">Service schema URL (optional)</Label>
+                <Label htmlFor="schemaUrl">Service schema URL</Label>
                 <Input
                   id="schemaUrl"
                   className="font-mono text-sm"
-                  placeholder="https://example.com/escrow-v1.openapi.json"
+                  placeholder="https://escrow.example/pontmore/escrow-http/v1/openapi.json"
                   value={input.serviceSchemaUrl ?? ''}
                   onChange={(e) => handleField('serviceSchemaUrl', e.target.value)}
                 />
-                {input.serviceSchemaUrl && (
-                  <div className="mt-2">
-                    <Select
-                      value={input.serviceSchemaType || 'openapi'}
-                      onValueChange={(v) => handleField('serviceSchemaType', v)}
-                    >
-                      <SelectTrigger className="w-40"><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="openapi">OpenAPI</SelectItem>
-                        <SelectItem value="asyncapi">AsyncAPI</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                )}
                 <p className="mt-1 text-xs text-muted-foreground">
-                  PIP-01: service contains only a schema pointer. The endpoint and
-                  operations are defined by the referenced schema.
+                  Descriptor content publishes only <code>service.schema</code>. Contract clients take the operation prefix from the OpenAPI <code>servers[0].url</code>.
                 </p>
               </div>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={input.advertiseContract !== false}
+                  onChange={(e) => handleField('advertiseContract', e.target.checked)}
+                />
+                Advertise <code>pontmore/escrow-http@1</code> with the contract tag
+              </label>
             </CardContent>
           </Card>
 

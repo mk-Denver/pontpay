@@ -57,6 +57,14 @@ export interface AgentRegistrationInput {
   serviceSchemaType?: string;
   /** Optional service schema URL (https://). */
   serviceSchemaUrl?: string;
+  /** Common contract identifier advertised by the pontmore-contract tag. */
+  serviceContract?: string;
+  /** When true, publish the pontmore-contract tag. Descriptor content stays schema-only. */
+  advertiseContract?: boolean;
+  /** HTTPS operation prefix with no trailing slash. */
+  serviceBaseUrl?: string;
+  requiredCapabilities?: string[];
+  optionalCapabilities?: string[];
 
   // ── NIP-69 Offer (kind 38383) ──
   /** Offer swap direction (buy = fiat_to_btc, sell = btc_to_fiat). */
@@ -98,6 +106,16 @@ function defaultInput(): AgentRegistrationInput {
     escrowExpiresAt: now + 30 * DAY,
     serviceSchemaType: '',
     serviceSchemaUrl: '',
+    serviceContract: 'pontmore/escrow-http@1',
+    advertiseContract: true,
+    serviceBaseUrl: '',
+    requiredCapabilities: [
+      'pontmore/escrow-http@1',
+      'pontmore/quote@1',
+      'pontmore/funding-bolt11@1',
+      'pontmore/payout-lightning-address@1',
+    ],
+    optionalCapabilities: ['pontmore/coordination-relay@1'],
     direction: 'sell',
     currency: 'KES',
     price: '',
@@ -141,10 +159,10 @@ function buildEscrowContent(input: AgentRegistrationInput): string {
     expires_at: input.escrowExpiresAt,
   };
 
-  if (input.serviceSchemaType && input.serviceSchemaUrl) {
+  if (input.serviceSchemaUrl) {
     content.service = {
       schema: {
-        type: input.serviceSchemaType,
+        type: input.serviceSchemaType || 'openapi',
         url: input.serviceSchemaUrl,
       },
     };
@@ -161,6 +179,9 @@ function buildEscrowTags(input: AgentRegistrationInput): string[][] {
   ];
   for (const network of input.escrowNetworks) {
     tags.push(['t', `pontmore-network:${network}`]);
+  }
+  if (input.serviceSchemaUrl && input.advertiseContract !== false) {
+    tags.push(['t', `pontmore-contract:${input.serviceContract || 'pontmore/escrow-http@1'}`]);
   }
   return tags;
 }
