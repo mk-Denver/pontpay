@@ -11,7 +11,7 @@ import type { NostrEvent } from '@nostrify/nostrify';
 import { useLocalStorage } from '@/hooks/useLocalStorage';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useToast } from '@/hooks/useToast';
-import { EscrowHttpClient, assertInterfaceMatchesDescriptor } from '@/lib/escrow/client';
+import { EscrowHttpClient } from '@/lib/escrow/client';
 import { LegacyEscrowClient, type LegacyCreateEscrowRequest } from '@/lib/escrow/legacyClient';
 import {
   ESCROW_CONNECTION_KEY,
@@ -21,6 +21,7 @@ import {
 } from '@/lib/escrow/connection';
 import {
   evaluateEscrowEvent,
+  evaluateInterfaceDocument,
   loadEnvConfiguredDescriptorEvents,
   resolveLegacySchemaEndpoint,
   validateEscrowSchema,
@@ -146,33 +147,31 @@ export function useEscrowConnection() {
             connectedAt: Date.now(),
           };
         } else {
-          if (!escrow.service.base_url || !escrow.service.required_capabilities) {
-            throw new Error('Contract descriptor is missing base_url or required capabilities');
-          }
-          await validateEscrowSchema(escrow.service);
+          const validated = await validateEscrowSchema(escrow.service);
           const probe = new EscrowHttpClient({
-            baseUrl: escrow.service.base_url,
+            baseUrl: validated.baseUrl,
             signer: user?.signer ?? null,
           });
           const live: InterfaceDocument = await probe.getInterface();
-          assertInterfaceMatchesDescriptor(live, {
-            base_url: escrow.service.base_url,
-            required_capabilities: escrow.service.required_capabilities,
-            optional_capabilities: escrow.service.optional_capabilities ?? [],
+          const interfaceSelection = evaluateInterfaceDocument(live, {
+            baseUrl: validated.baseUrl,
             networks: escrow.networks,
           });
+          if (!interfaceSelection.ok) {
+            throw new Error(interfaceSelection.reason ?? 'Escrow interface is not selectable');
+          }
           conn = {
             pubkey: escrow.event.pubkey,
             d: escrow.d,
             escrowType: escrow.escrowType,
-            endpoint: escrow.service.base_url,
+            endpoint: validated.baseUrl,
             schemaType: escrow.service.schema.type,
             schemaUrl: escrow.service.schema.url,
             mode: 'contract',
-            contract: escrow.service.contract ?? '',
+            contract: live.contract,
             escrowPubkey: live.escrow_pubkey,
-            requiredCapabilities: escrow.service.required_capabilities,
-            optionalCapabilities: escrow.service.optional_capabilities ?? [],
+            requiredCapabilities: live.required_capabilities,
+            optionalCapabilities: live.optional_capabilities ?? [],
             networks: escrow.networks,
             descriptorEvent,
             connectedAt: Date.now(),

@@ -20,6 +20,33 @@ describe('backward compatible escrow state', () => {
     expect(restored?.endpoint).toBe('https://legacy.example/escrow');
   });
 
+  it('loads a contract selection saved by the earlier revision of this branch', () => {
+    const restored = normalizeStoredConnection({
+      pubkey: 'a'.repeat(64),
+      d: 'escrow',
+      escrowType: 'custodial_escrow',
+      endpoint: 'https://escrow-a.example/pontmore/escrow-http/v1',
+      schemaType: 'openapi',
+      schemaUrl: 'https://escrow-a.example/pontmore/escrow-http/v1/openapi.json',
+      connectedAt: 1,
+      mode: 'contract',
+      contract: 'pontmore/escrow-http@1',
+      escrowPubkey: '3'.repeat(64),
+      requiredCapabilities: [
+        'pontmore/escrow-http@1',
+        'pontmore/quote@1',
+        'pontmore/funding-bolt11@1',
+        'pontmore/payout-lightning-address@1',
+      ],
+      optionalCapabilities: [],
+      networks: ['lightning'],
+    });
+    expect(restored).not.toBeNull();
+    expect(isLegacyConnection(restored)).toBe(false);
+    expect(restored?.endpoint).toBe('https://escrow-a.example/pontmore/escrow-http/v1');
+    expect(restored?.requiredCapabilities).toContain('pontmore/funding-bolt11@1');
+  });
+
   it('loads a coordination root created before quote commitments', () => {
     const root = {
       id: 'c'.repeat(64),

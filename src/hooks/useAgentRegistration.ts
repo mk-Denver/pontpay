@@ -57,8 +57,10 @@ export interface AgentRegistrationInput {
   serviceSchemaType?: string;
   /** Optional service schema URL (https://). */
   serviceSchemaUrl?: string;
-  /** Common contract identifier. Defaults to pontmore/escrow-http@1 when base URL is set. */
+  /** Common contract identifier advertised by the pontmore-contract tag. */
   serviceContract?: string;
+  /** When true, publish the pontmore-contract tag. Descriptor content stays schema-only. */
+  advertiseContract?: boolean;
   /** HTTPS operation prefix with no trailing slash. */
   serviceBaseUrl?: string;
   requiredCapabilities?: string[];
@@ -105,6 +107,7 @@ function defaultInput(): AgentRegistrationInput {
     serviceSchemaType: '',
     serviceSchemaUrl: '',
     serviceContract: 'pontmore/escrow-http@1',
+    advertiseContract: true,
     serviceBaseUrl: '',
     requiredCapabilities: [
       'pontmore/escrow-http@1',
@@ -156,22 +159,10 @@ function buildEscrowContent(input: AgentRegistrationInput): string {
     expires_at: input.escrowExpiresAt,
   };
 
-  if (input.serviceSchemaUrl && input.serviceBaseUrl) {
+  if (input.serviceSchemaUrl) {
     content.service = {
-      contract: input.serviceContract || 'pontmore/escrow-http@1',
-      base_url: input.serviceBaseUrl.replace(/\/$/, ''),
-      auth: 'nip98',
-      required_capabilities: input.requiredCapabilities ?? [],
-      optional_capabilities: input.optionalCapabilities ?? [],
       schema: {
         type: input.serviceSchemaType || 'openapi',
-        url: input.serviceSchemaUrl,
-      },
-    };
-  } else if (input.serviceSchemaType && input.serviceSchemaUrl) {
-    content.service = {
-      schema: {
-        type: input.serviceSchemaType,
         url: input.serviceSchemaUrl,
       },
     };
@@ -189,7 +180,7 @@ function buildEscrowTags(input: AgentRegistrationInput): string[][] {
   for (const network of input.escrowNetworks) {
     tags.push(['t', `pontmore-network:${network}`]);
   }
-  if (input.serviceBaseUrl) {
+  if (input.serviceSchemaUrl && input.advertiseContract !== false) {
     tags.push(['t', `pontmore-contract:${input.serviceContract || 'pontmore/escrow-http@1'}`]);
   }
   return tags;

@@ -28,7 +28,7 @@ import { useEscrowConnection } from '@/hooks/useEscrowConnection';
 import { RelaySelector } from '@/components/RelaySelector';
 import { useDiscoveryRelays } from '@/hooks/useDiscoveryRelays';
 import { CashuWalletPanel } from '@/components/CashuWalletPanel';
-import { isDescriptorSelectable, parsePontmoreEscrow } from '@/lib/pontmore';
+import { isDescriptorSelectable } from '@/lib/pontmore';
 import { evaluateEscrowEvent } from '@/lib/escrow/selection';
 import { useToast } from '@/hooks/useToast';
 
@@ -220,7 +220,6 @@ export default function EscrowPage() {
         ) : (
           <div className="space-y-3">
             {escrows.map((escrow) => {
-              const parsed = escrow.signedEvent ? parsePontmoreEscrow(escrow.signedEvent) : escrow;
               const selection = escrow.signedEvent
                 ? evaluateEscrowEvent(escrow.signedEvent)
                 : { ok: false, reason: 'Missing signed descriptor event' };
@@ -263,15 +262,15 @@ export default function EscrowPage() {
                           {escrow.networks.map((n) => (
                             <Badge key={n} variant="outline" className="text-xs capitalize">{n}</Badge>
                           ))}
-                          {(parsed?.service?.required_capabilities ?? []).map((cap) => (
+                          {isActive && (connection?.requiredCapabilities ?? []).map((cap) => (
                             <Badge key={cap} variant="outline" className="text-xs">{cap}</Badge>
                           ))}
                         </div>
 
-                        {escrow.service?.base_url && (
+                        {escrow.service?.schema?.url && (
                           <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                             <FileJson className="h-3.5 w-3.5" />
-                            <span className="font-mono truncate">{escrow.service.base_url}</span>
+                            <span className="font-mono truncate">{escrow.service.schema.url}</span>
                           </div>
                         )}
 

@@ -1,8 +1,10 @@
 /**
  * PIP-01 descriptor selection for pontmore/escrow-http@1.
  *
- * Unknown required capabilities are rejected. Unknown optional capabilities
- * are ignored. Selection uses the advertised contract and capabilities only.
+ * Descriptor content stays upstream-shaped: `service` contains only `schema`.
+ * A contract escrow is detected by `["t", "pontmore-contract:pontmore/escrow-http@1"]`.
+ * Capabilities and auth come from GET /interface after resolving servers[0].url.
+ * No contract tag means legacy schema invocation.
  */
 
 import type { NostrEvent } from '@nostrify/nostrify';
@@ -13,6 +15,7 @@ import {
   FUNDING_CAPABILITIES,
   PAYOUT_CAPABILITIES,
   QUOTE_CAPABILITY,
+  type InterfaceDocument,
 } from '@/lib/escrow/contract';
 import { assertSafeBaseUrl, assertSafeHttpsUrl, safeFetchJson } from '@/lib/escrow/fetchSafety';
 import type { PontmoreEscrow, PontmoreEscrowService } from '@/lib/pontmore';
@@ -26,16 +29,17 @@ export interface SelectionResult {
   kind?: EscrowSelectionKind;
 }
 
-export interface ValidatedEscrowSelection {
-  escrow: PontmoreEscrow;
-  service: PontmoreEscrowService & {
-    contract: string;
-    base_url: string;
-    auth: string;
-    required_capabilities: string[];
-    optional_capabilities: string[];
-  };
-}
+export const CONTRACT_TAG_PREFIX = 'pontmore-contract:';
+
+/** Fields written into `service` by the earlier revision of this branch. */
+const PREVIOUS_BRANCH_SERVICE_KEYS = new Set([
+  'schema',
+  'contract',
+  'base_url',
+  'auth',
+  'required_capabilities',
+  'optional_capabilities',
+]);
 
 const BASELINE_PATHS: Array<{ path: string; method: string }> = [
   { path: '/interface', method: 'get' },
@@ -68,7 +72,23 @@ function hasAny(list: string[], ids: readonly string[]): boolean {
   return ids.some((id) => list.includes(id));
 }
 
-/** Structural + capability checks that do not require a network fetch. */
+export function serviceContainsOnlySchema(serviceKeys: string[] | undefined): boolean {
+  if (!serviceKeys || serviceKeys.length === 0) return false;
+  return serviceKeys.every((key) => key === 'schema');
+}
+
+/** Earlier branch descriptors stored contract fields beside schema. */
+export function isPreviousBranchServiceShape(serviceKeys: string[] | undefined): boolean {
+  if (!serviceKeys || serviceKeys.length === 0) return false;
+  if (serviceContainsOnlySchema(serviceKeys)) return false;
+  return serviceKeys.every((key) => PREVIOUS_BRANCH_SERVICE_KEYS.has(key));
+}
+
+export function advertisesEscrowHttpContract(contractTagValues: string[] | undefined): boolean {
+  return (contractTagValues ?? []).includes(ESCROW_HTTP_CONTRACT);
+}
+
+/** Structural checks that do not require a network fetch. */
 export function evaluateDescriptorSelection(
   escrow: PontmoreEscrow,
   opts?: {
@@ -76,10 +96,11 @@ export function evaluateDescriptorSelection(
     supportedCapabilities?: readonly string[];
     contractTagValues?: string[];
     networkTagValues?: string[];
+    /** Load descriptors saved by the earlier revision of this branch. */
+    allowPreviousBranchServiceFields?: boolean;
   },
 ): SelectionResult {
   const now = opts?.now ?? Math.floor(Date.now() / 1000);
-  const supported = opts?.supportedCapabilities ?? CLIENT_SUPPORTED_CAPABILITIES;
 
   if (escrow.version !== 1) {
     return { ok: false, reason: 'Unsupported descriptor version' };
@@ -107,47 +128,69 @@ export function evaluateDescriptorSelection(
     return { ok: false, reason: 'Descriptor has no service schema' };
   }
 
-  // Schema-only PIP-01 descriptors remain selectable through the legacy adapter.
-  if (!service.contract) {
-    if (service.schema.type !== 'openapi' && service.schema.type !== 'asyncapi') {
-      return { ok: false, reason: `Unsupported schema type: ${service.schema.type}` };
+  const serviceKeys = escrow.serviceKeys ?? Object.keys(service).filter((key) => {
+    const value = service[key as keyof PontmoreEscrowService];
+    return value !== undefined;
+  });
+  const schemaOnly = serviceContainsOnlySchema(serviceKeys);
+  const previousBranch = isPreviousBranchServiceShape(serviceKeys);
+  if (!schemaOnly && !(opts?.allowPreviousBranchServiceFields !== false && previousBranch)) {
+    return { ok: false, reason: 'service must contain only schema' };
+  }
+
+  if (service.schema.type !== 'openapi' && service.schema.type !== 'asyncapi') {
+    return { ok: false, reason: `Unsupported schema type: ${service.schema.type}` };
+  }
+  try {
+    assertSafeHttpsUrl(service.schema.url, 'service.schema.url');
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : 'Unsafe service URL' };
+  }
+
+  const tags = opts?.contractTagValues ?? [];
+  for (const tagged of tags) {
+    if (tagged !== ESCROW_HTTP_CONTRACT) {
+      return { ok: false, reason: `Unsupported contract identifier: ${tagged}` };
     }
-    try {
-      assertSafeHttpsUrl(service.schema.url, 'service.schema.url');
-    } catch (err) {
-      return { ok: false, reason: err instanceof Error ? err.message : 'Unsafe service URL' };
-    }
+  }
+
+  const taggedContract = advertisesEscrowHttpContract(tags);
+  const previousBranchContract = previousBranch && service.contract === ESCROW_HTTP_CONTRACT;
+  if (!taggedContract && !previousBranchContract) {
     return { ok: true, kind: 'legacy' };
   }
 
   if (service.schema.type !== 'openapi') {
     return { ok: false, reason: 'Common-contract descriptors must use an OpenAPI schema' };
   }
-  if (service.contract !== ESCROW_HTTP_CONTRACT) {
-    return { ok: false, reason: `Unsupported contract identifier: ${service.contract}` };
-  }
-  if (opts?.contractTagValues) {
-    for (const tagged of opts.contractTagValues) {
-      if (tagged !== service.contract) {
-        return { ok: false, reason: 'pontmore-contract tag does not match content.service.contract' };
-      }
-    }
-  }
-  if (service.auth !== 'nip98') {
-    return { ok: false, reason: 'service.auth must be nip98' };
-  }
-  if (!service.base_url) {
-    return { ok: false, reason: 'Descriptor missing service.base_url' };
-  }
-  try {
-    assertSafeBaseUrl(service.base_url);
-    assertSafeHttpsUrl(service.schema.url, 'service.schema.url');
-  } catch (err) {
-    return { ok: false, reason: err instanceof Error ? err.message : 'Unsafe service URL' };
-  }
 
-  const required = service.required_capabilities ?? [];
-  const optional = service.optional_capabilities ?? [];
+  return { ok: true, kind: 'contract' };
+}
+
+/**
+ * Validate GET /interface after the contract OpenAPI servers[0].url is known.
+ * Unknown required capabilities are rejected. Unknown optional capabilities are ignored.
+ */
+export function evaluateInterfaceDocument(
+  live: InterfaceDocument,
+  opts: {
+    baseUrl: string;
+    networks: string[];
+    supportedCapabilities?: readonly string[];
+  },
+): SelectionResult {
+  const supported = opts.supportedCapabilities ?? CLIENT_SUPPORTED_CAPABILITIES;
+  if (live.contract !== ESCROW_HTTP_CONTRACT) {
+    return { ok: false, reason: `Unsupported contract identifier: ${live.contract}` };
+  }
+  if (live.auth !== 'nip98') {
+    return { ok: false, reason: 'interface auth must be nip98' };
+  }
+  if (live.base_url !== opts.baseUrl) {
+    return { ok: false, reason: 'Live interface base_url does not match servers[0].url' };
+  }
+  const required = live.required_capabilities ?? [];
+  const optional = live.optional_capabilities ?? [];
   if (required.length === 0) {
     return { ok: false, reason: 'required_capabilities must be a non-empty array' };
   }
@@ -170,30 +213,35 @@ export function evaluateDescriptorSelection(
   if (!hasAny(required, FUNDING_CAPABILITIES) || !hasAny(required, PAYOUT_CAPABILITIES)) {
     return { ok: false, reason: 'required_capabilities must include a funding and a payout capability' };
   }
-
   for (const id of required) {
     if (!supported.includes(id)) {
       return { ok: false, reason: `Unknown or unsupported required capability: ${id}` };
     }
   }
-
+  const advertised = [...required, ...optional];
   const clientHasFunding = FUNDING_CAPABILITIES.some(
-    (cap) => supported.includes(cap) && (required.includes(cap) || optional.includes(cap)),
+    (cap) => supported.includes(cap) && advertised.includes(cap),
   );
   const clientHasPayout = PAYOUT_CAPABILITIES.some(
-    (cap) => supported.includes(cap) && (required.includes(cap) || optional.includes(cap)),
+    (cap) => supported.includes(cap) && advertised.includes(cap),
   );
   if (!clientHasFunding || !clientHasPayout) {
     return { ok: false, reason: 'Client wallet support does not cover an advertised funding and payout capability' };
   }
-
+  if (live.networks.length > 0) {
+    const sameNetworks = live.networks.length === opts.networks.length
+      && [...live.networks].sort().join() === [...opts.networks].sort().join();
+    if (!sameNetworks) {
+      return { ok: false, reason: 'Live interface networks do not match the descriptor' };
+    }
+  }
   return { ok: true, kind: 'contract' };
 }
 
 export function contractTagsFromEvent(event: { tags: string[][] }): string[] {
   return event.tags
-    .filter(([n, v]) => n === 't' && typeof v === 'string' && v.startsWith('pontmore-contract:'))
-    .map(([, v]) => v.replace('pontmore-contract:', ''));
+    .filter(([n, v]) => n === 't' && typeof v === 'string' && v.startsWith(CONTRACT_TAG_PREFIX))
+    .map(([, v]) => v.slice(CONTRACT_TAG_PREFIX.length));
 }
 
 export function networkTagsFromEvent(event: { tags: string[][] }): string[] {
@@ -204,7 +252,11 @@ export function networkTagsFromEvent(event: { tags: string[][] }): string[] {
 
 export function evaluateEscrowEvent(
   event: NostrEvent,
-  opts?: { now?: number; supportedCapabilities?: readonly string[] },
+  opts?: {
+    now?: number;
+    supportedCapabilities?: readonly string[];
+    allowPreviousBranchServiceFields?: boolean;
+  },
 ): SelectionResult & { escrow?: PontmoreEscrow } {
   const escrow = parsePontmoreEscrow(event);
   if (!escrow) return { ok: false, reason: 'Event is not a PIP-01 escrow descriptor' };
@@ -213,6 +265,7 @@ export function evaluateEscrowEvent(
     supportedCapabilities: opts?.supportedCapabilities,
     contractTagValues: contractTagsFromEvent(event),
     networkTagValues: networkTagsFromEvent(event),
+    allowPreviousBranchServiceFields: opts?.allowPreviousBranchServiceFields ?? true,
   });
   return { ...result, escrow };
 }
@@ -248,6 +301,17 @@ function schemaHasBaselineOperations(schema: Record<string, unknown>): boolean {
   return schemaHasOperations(schema, BASELINE_PATHS);
 }
 
+export function baseUrlFromSchema(schema: Record<string, unknown>): string {
+  if (!Array.isArray(schema.servers) || schema.servers.length === 0) {
+    throw new Error('OpenAPI schema has no servers[0].url');
+  }
+  const first = schema.servers[0] as Record<string, unknown>;
+  if (typeof first.url !== 'string' || !first.url) {
+    throw new Error('OpenAPI schema has no servers[0].url');
+  }
+  return assertSafeBaseUrl(first.url);
+}
+
 /** Fetch a legacy schema-only descriptor and resolve its provider endpoint. */
 export async function resolveLegacySchemaEndpoint(
   service: PontmoreEscrowService,
@@ -258,21 +322,20 @@ export async function resolveLegacySchemaEndpoint(
   }
   const schema = fetched.json as Record<string, unknown>;
   if (service.schema.type === 'openapi') {
-    if (!Array.isArray(schema.servers) || schema.servers.length === 0) {
-      throw new Error('OpenAPI schema has no servers[0].url');
-    }
-    const first = schema.servers[0] as Record<string, unknown>;
-    if (typeof first.url !== 'string') throw new Error('OpenAPI schema has no servers[0].url');
-    return first.url.replace(/\/$/, '');
+    return baseUrlFromSchema(schema);
   }
   throw new Error(`Unsupported schema type: ${service.schema.type}`);
 }
 
-/** Fetch and validate the OpenAPI schema advertised by the descriptor. */
+export interface ValidatedContractSchema {
+  schema: Record<string, unknown>;
+  baseUrl: string;
+}
+
+/** Fetch the contract OpenAPI and take the operation prefix from servers[0].url. */
 export async function validateEscrowSchema(
   service: PontmoreEscrowService,
-): Promise<Record<string, unknown>> {
-  if (!service.base_url) throw new Error('Missing service.base_url');
+): Promise<ValidatedContractSchema> {
   const fetched = await safeFetchJson(service.schema.url, 'service.schema.url');
   if (!fetched.json || typeof fetched.json !== 'object') {
     throw new Error('OpenAPI schema is not an object');
@@ -284,12 +347,9 @@ export async function validateEscrowSchema(
       throw new Error('OpenAPI document must be version 3.1');
     }
   }
-  if (!Array.isArray(schema.servers) || schema.servers.length === 0) {
-    throw new Error('OpenAPI schema has no servers[0].url');
-  }
-  const first = schema.servers[0] as Record<string, unknown>;
-  if (first.url !== service.base_url) {
-    throw new Error('OpenAPI servers[0].url must equal service.base_url');
+  const baseUrl = baseUrlFromSchema(schema);
+  if (service.base_url && service.base_url !== baseUrl) {
+    throw new Error('OpenAPI servers[0].url must equal the previously saved service.base_url');
   }
   if (!schemaDeclaresContract(schema)) {
     throw new Error('OpenAPI schema does not declare pontmore/escrow-http@1');
@@ -297,7 +357,7 @@ export async function validateEscrowSchema(
   if (!schemaHasBaselineOperations(schema)) {
     throw new Error('OpenAPI schema is missing a baseline escrow-http operation');
   }
-  return schema;
+  return { schema, baseUrl };
 }
 
 /** Parse configured signed descriptor events from a JSON string. */

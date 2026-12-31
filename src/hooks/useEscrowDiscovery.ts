@@ -53,8 +53,12 @@ export function useEscrowDiscovery(relays?: string[], configuredEvents: NostrEve
         .map(parsePontmoreEscrow)
         .filter((e): e is PontmoreEscrow => e !== null)
         .sort((a, b) => {
-          const aContract = a.service?.contract === 'pontmore/escrow-http@1' ? 1 : 0;
-          const bContract = b.service?.contract === 'pontmore/escrow-http@1' ? 1 : 0;
+          const aContract = a.signedEvent
+            ? evaluateEscrowEvent(a.signedEvent as NostrEvent).kind === 'contract' ? 1 : 0
+            : 0;
+          const bContract = b.signedEvent
+            ? evaluateEscrowEvent(b.signedEvent as NostrEvent).kind === 'contract' ? 1 : 0
+            : 0;
           if (aContract !== bContract) return bContract - aContract;
           return b.event.created_at - a.event.created_at;
         });

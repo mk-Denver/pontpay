@@ -1,7 +1,7 @@
 /**
  * Generic pontmore/escrow-http@1 client.
  *
- * HTTPS + JSON + NIP-98. Paths are appended to the descriptor service.base_url.
+ * HTTPS + JSON + NIP-98. Paths are appended to the OpenAPI servers[0].url prefix.
  * Provider-specific operation names are not used.
  */
 

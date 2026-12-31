@@ -1,9 +1,18 @@
-import { describe, expect, it } from 'vitest';
-import { evaluateDescriptorSelection } from '@/lib/escrow/selection';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  evaluateDescriptorSelection,
+  evaluateEscrowEvent,
+  evaluateInterfaceDocument,
+  validateEscrowSchema,
+} from '@/lib/escrow/selection';
 import type { PontmoreEscrow } from '@/lib/pontmore';
-import { CLIENT_SUPPORTED_CAPABILITIES } from '@/lib/escrow/contract';
+import { CLIENT_SUPPORTED_CAPABILITIES, type InterfaceDocument } from '@/lib/escrow/contract';
+import type { NostrEvent } from '@nostrify/nostrify';
 
 function escrowFromContent(content: Record<string, unknown>): PontmoreEscrow {
+  const service = content.service && typeof content.service === 'object'
+    ? content.service as PontmoreEscrow['service']
+    : undefined;
   return {
     event: { id: 'a'.repeat(64), pubkey: 'b'.repeat(64), kind: 30361, created_at: 1 },
     d: 'escrow',
@@ -11,25 +20,16 @@ function escrowFromContent(content: Record<string, unknown>): PontmoreEscrow {
     escrowType: typeof content.escrow_type === 'string' ? content.escrow_type : '',
     networks: Array.isArray(content.networks) ? content.networks as string[] : [],
     expiresAt: typeof content.expires_at === 'number' ? content.expires_at : 0,
-    service: content.service as PontmoreEscrow['service'],
+    service,
+    serviceKeys: service ? Object.keys(content.service as Record<string, unknown>) : undefined,
   };
 }
 
-const lightning = {
+const schemaOnly = {
   version: 1,
   escrow_type: 'custodial_escrow',
   networks: ['lightning'],
   service: {
-    contract: 'pontmore/escrow-http@1',
-    base_url: 'https://escrow-a.example/pontmore/escrow-http/v1',
-    auth: 'nip98',
-    required_capabilities: [
-      'pontmore/escrow-http@1',
-      'pontmore/quote@1',
-      'pontmore/funding-bolt11@1',
-      'pontmore/payout-lightning-address@1',
-    ],
-    optional_capabilities: ['pontmore/coordination-relay@1'],
     schema: {
       type: 'openapi',
       url: 'https://escrow-a.example/pontmore/escrow-http/v1/openapi.json',
@@ -38,111 +38,183 @@ const lightning = {
   expires_at: 1780000000,
 };
 
-const cashu = {
-  version: 1,
-  escrow_type: 'cashu_escrow',
-  networks: ['cashu', 'lightning'],
-  service: {
-    contract: 'pontmore/escrow-http@1',
-    base_url: 'https://escrow-b.example/pontmore/escrow-http/v1',
-    auth: 'nip98',
-    required_capabilities: [
-      'pontmore/escrow-http@1',
-      'pontmore/quote@1',
-      'pontmore/funding-cashu-p2pk@1',
-      'pontmore/payout-cashu-p2pk@1',
-    ],
-    optional_capabilities: ['pontmore/payout-bolt11@1', 'pontmore/coordination-relay@1'],
-    schema: {
-      type: 'openapi',
-      url: 'https://escrow-b.example/pontmore/escrow-http/v1/openapi.json',
-    },
-  },
-  expires_at: 1780000000,
+const lightningInterface: InterfaceDocument = {
+  contract: 'pontmore/escrow-http@1',
+  base_url: 'https://escrow-a.example/pontmore/escrow-http/v1',
+  auth: 'nip98',
+  escrow_pubkey: '3'.repeat(64),
+  networks: ['lightning'],
+  required_capabilities: [
+    'pontmore/escrow-http@1',
+    'pontmore/quote@1',
+    'pontmore/funding-bolt11@1',
+    'pontmore/payout-lightning-address@1',
+  ],
+  optional_capabilities: ['pontmore/coordination-relay@1'],
 };
 
 describe('escrow descriptor selection', () => {
   const now = 1770000000;
 
-  it('accepts a custodial Lightning descriptor', () => {
-    const result = evaluateDescriptorSelection(escrowFromContent(lightning), {
+  it('detects a contract escrow from the pontmore-contract tag', () => {
+    const result = evaluateDescriptorSelection(escrowFromContent(schemaOnly), {
       now,
       supportedCapabilities: CLIENT_SUPPORTED_CAPABILITIES,
+      contractTagValues: ['pontmore/escrow-http@1'],
     });
     expect(result.ok).toBe(true);
+    expect(result.kind).toBe('contract');
   });
 
-  it('accepts a Cashu descriptor with the same client capabilities', () => {
-    const result = evaluateDescriptorSelection(escrowFromContent(cashu), {
+  it('treats a schema-only descriptor with no contract tag as legacy', () => {
+    const result = evaluateDescriptorSelection(escrowFromContent(schemaOnly), {
       now,
       supportedCapabilities: CLIENT_SUPPORTED_CAPABILITIES,
+      contractTagValues: [],
     });
     expect(result.ok).toBe(true);
+    expect(result.kind).toBe('legacy');
   });
 
-  it('rejects an unknown required capability', () => {
-    const descriptor = {
-      ...cashu,
+  it('rejects a descriptor whose service contains fields other than schema', () => {
+    const result = evaluateDescriptorSelection(escrowFromContent({
+      ...schemaOnly,
       service: {
-        ...cashu.service,
-        required_capabilities: [...cashu.service.required_capabilities, 'example/unknown-required@1'],
+        schema: schemaOnly.service.schema,
+        operator_note: 'not allowed',
       },
-    };
-    const result = evaluateDescriptorSelection(escrowFromContent(descriptor), {
+    }), {
       now,
+      contractTagValues: ['pontmore/escrow-http@1'],
+    });
+    expect(result.ok).toBe(false);
+    expect(result.reason).toMatch(/only schema/);
+  });
+
+  it('still loads a descriptor saved by the earlier revision of this branch', () => {
+    const event = {
+      id: 'a'.repeat(64),
+      pubkey: 'b'.repeat(64),
+      kind: 30361,
+      created_at: 1,
+      sig: 'c'.repeat(128),
+      tags: [
+        ['d', 'escrow'],
+        ['t', 'pontmore-network:lightning'],
+        ['t', 'pontmore-contract:pontmore/escrow-http@1'],
+      ],
+      content: JSON.stringify({
+        version: 1,
+        escrow_type: 'custodial_escrow',
+        networks: ['lightning'],
+        expires_at: 1780000000,
+        service: {
+          contract: 'pontmore/escrow-http@1',
+          base_url: 'https://escrow-a.example/pontmore/escrow-http/v1',
+          auth: 'nip98',
+          required_capabilities: [
+            'pontmore/escrow-http@1',
+            'pontmore/quote@1',
+            'pontmore/funding-bolt11@1',
+            'pontmore/payout-lightning-address@1',
+          ],
+          optional_capabilities: [],
+          schema: schemaOnly.service.schema,
+        },
+      }),
+    } as NostrEvent;
+    const result = evaluateEscrowEvent(event, { now });
+    expect(result.ok).toBe(true);
+    expect(result.kind).toBe('contract');
+  });
+
+  it('rejects an unsupported contract tag', () => {
+    const result = evaluateDescriptorSelection(escrowFromContent(schemaOnly), {
+      now,
+      contractTagValues: ['pontmore/escrow-http@2'],
+    });
+    expect(result.ok).toBe(false);
+    expect(result.reason).toMatch(/Unsupported contract/);
+  });
+});
+
+describe('GET /interface capability selection', () => {
+  it('accepts a supported interface document', () => {
+    const result = evaluateInterfaceDocument(lightningInterface, {
+      baseUrl: lightningInterface.base_url,
+      networks: ['lightning'],
+      supportedCapabilities: CLIENT_SUPPORTED_CAPABILITIES,
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it('rejects an unknown required capability from /interface', () => {
+    const result = evaluateInterfaceDocument({
+      ...lightningInterface,
+      required_capabilities: [...lightningInterface.required_capabilities, 'example/unknown-required@1'],
+    }, {
+      baseUrl: lightningInterface.base_url,
+      networks: ['lightning'],
       supportedCapabilities: CLIENT_SUPPORTED_CAPABILITIES,
     });
     expect(result.ok).toBe(false);
     expect(result.reason).toMatch(/required capability/);
   });
 
-  it('accepts a legacy schema-only descriptor', () => {
-    const result = evaluateDescriptorSelection(escrowFromContent({
-      version: 1,
-      escrow_type: 'custodial_escrow',
+  it('ignores an unknown optional capability from /interface', () => {
+    const result = evaluateInterfaceDocument({
+      ...lightningInterface,
+      optional_capabilities: ['example/unknown-optional@1'],
+    }, {
+      baseUrl: lightningInterface.base_url,
       networks: ['lightning'],
-      expires_at: 1780000000,
-      service: {
-        schema: {
-          type: 'openapi',
-          url: 'https://api.staging.example/escrow/openapi.json',
-        },
-      },
-    }), {
-      now,
       supportedCapabilities: CLIENT_SUPPORTED_CAPABILITIES,
     });
     expect(result.ok).toBe(true);
-    expect(result.kind).toBe('legacy');
   });
 
-  it('still rejects a contract descriptor with an unknown required capability', () => {
-    const descriptor = {
-      ...lightning,
-      service: {
-        ...lightning.service,
-        required_capabilities: [...lightning.service.required_capabilities, 'example/unknown-required@1'],
-      },
-    };
-    const result = evaluateDescriptorSelection(escrowFromContent(descriptor), {
-      now,
-      supportedCapabilities: CLIENT_SUPPORTED_CAPABILITIES,
+  it('rejects an interface whose auth is not nip98', () => {
+    const result = evaluateInterfaceDocument({
+      ...lightningInterface,
+      auth: 'nip98',
+      contract: 'pontmore/escrow-http@1',
+    }, {
+      baseUrl: 'https://other.example/pontmore/escrow-http/v1',
+      networks: ['lightning'],
     });
     expect(result.ok).toBe(false);
+    expect(result.reason).toMatch(/servers\[0\]\.url/);
   });
+});
 
-  it('ignores an unknown optional capability', () => {
-    const descriptor = {
-      ...lightning,
-      service: {
-        ...lightning.service,
-        optional_capabilities: ['example/unknown-optional@1'],
+describe('contract OpenAPI base URL', () => {
+  it('takes the operation prefix from servers[0].url', async () => {
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'pontmore/escrow-http@1', version: '1' },
+      servers: [{ url: 'https://escrow-a.example/pontmore/escrow-http/v1' }],
+      paths: {
+        '/interface': { get: {} },
+        '/openapi.json': { get: {} },
+        '/quotes': { post: {} },
+        '/coordinations': { post: {} },
+        '/coordinations/{coordination_id}': { get: {} },
+        '/coordinations/{coordination_id}/actions': { post: {} },
+        '/coordinations/{coordination_id}/funding-instructions': { get: {} },
+        '/coordinations/{coordination_id}/funding': { post: {} },
+        '/coordinations/{coordination_id}/payout': { put: {} },
+        '/coordinations/{coordination_id}/recovery': { get: {} },
       },
-    };
-    const result = evaluateDescriptorSelection(escrowFromContent(descriptor), {
-      now,
-      supportedCapabilities: CLIENT_SUPPORTED_CAPABILITIES,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchImpl);
+
+    const validated = await validateEscrowSchema({
+      schema: {
+        type: 'openapi',
+        url: 'https://escrow-a.example/pontmore/escrow-http/v1/openapi.json',
+      },
     });
-    expect(result.ok).toBe(true);
+    expect(validated.baseUrl).toBe('https://escrow-a.example/pontmore/escrow-http/v1');
+    vi.unstubAllGlobals();
   });
 });

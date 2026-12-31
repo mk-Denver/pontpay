@@ -93,8 +93,10 @@ export interface PontmoreEscrow {
   networks: string[];
   /** Unix timestamp after which the descriptor cannot be selected for a new coordination. */
   expiresAt: number;
-  /** Optional service block (PIP-01). Common-contract descriptors include contract fields. */
+  /** Optional service block (PIP-01). Content MUST contain only `schema`. */
   service?: PontmoreEscrowService;
+  /** Keys present on `content.service`, used to enforce the schema-only rule. */
+  serviceKeys?: string[];
 }
 
 /** The service block of a PIP-01 escrow descriptor. */
@@ -103,7 +105,10 @@ export interface PontmoreEscrowService {
     type: string;
     url: string;
   };
-  /** Present when the descriptor advertises pontmore/escrow-http@1. */
+  /**
+   * Previous branch revisions stored contract fields in `service`.
+   * Parsed only so saved descriptors from that revision still load.
+   */
   contract?: string;
   base_url?: string;
   auth?: string;
@@ -488,6 +493,7 @@ export function parsePontmoreEscrow(event: {
   let networks: string[] = [];
   let expiresAt = 0;
   let service: PontmoreEscrowService | undefined;
+  let serviceKeys: string[] | undefined;
 
   try {
     const c = JSON.parse(event.content);
@@ -500,6 +506,7 @@ export function parsePontmoreEscrow(event: {
       if (c.service && typeof c.service === 'object' && c.service.schema) {
         const s = c.service.schema;
         const svc = c.service as Record<string, unknown>;
+        serviceKeys = Object.keys(svc);
         service = {
           schema: {
             type: typeof s.type === 'string' ? s.type : '',
@@ -552,6 +559,7 @@ export function parsePontmoreEscrow(event: {
     networks,
     expiresAt,
     service,
+    serviceKeys,
   };
 }
 

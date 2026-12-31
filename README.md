@@ -121,13 +121,19 @@ PontPay prefers the common contract [`pontmore/escrow-http@1`](https://github.co
 
 ### Point PontPay at an escrow
 
-A contract escrow is selectable when its PIP-01 descriptor advertises:
+Descriptor content stays upstream-shaped: `service` contains only `schema`. A contract escrow is detected by the tag:
 
-- `service.contract`: `pontmore/escrow-http@1`
-- `service.base_url`: HTTPS operation prefix with no trailing slash
-- `service.auth`: `nip98`
-- `service.required_capabilities` including `pontmore/escrow-http@1`, `pontmore/quote@1`, one funding capability, and one payout capability
-- `service.schema.url`: OpenAPI document whose `servers[0].url` equals `base_url`
+```text
+["t", "pontmore-contract:pontmore/escrow-http@1"]
+```
+
+PontPay then:
+
+1. Fetches `service.schema.url` (the contract OpenAPI document)
+2. Takes the operation prefix from `servers[0].url`
+3. Calls `GET /interface` and rejects the escrow if `contract`, `auth`, or any required capability is unsupported
+
+Unknown optional capabilities are ignored. No contract tag means Legacy: PontPay uses the published schema through the legacy adapter.
 
 **Custodial Lightning escrow** typically requires `pontmore/funding-bolt11@1` and `pontmore/payout-lightning-address@1`.
 
@@ -144,15 +150,15 @@ export VITE_ESCROW_DESCRIPTOR_EVENTS='[{...signed lightning descriptor...},{...s
 npm run dev
 ```
 
-Unknown **required** capabilities are rejected. Unknown **optional** capabilities are ignored. A descriptor that publishes only `service.schema` is still selectable as Legacy and uses the previous create / funding_instructions / fund_status path.
+A descriptor with no contract tag remains selectable as Legacy and uses the previous create / funding_instructions / fund_status path. Descriptors and selections saved by the earlier revision of this branch, which stored contract fields inside `service`, still load.
 
-In development, `http://localhost` and `http://127.0.0.1` escrow base URLs are accepted so PontPay can run against a local custodial escrow (`http://localhost:3000/pontmore/escrow-http/v1`) and a local Cashu escrow (`http://127.0.0.1:8787`). Production still requires `https://`.
+In development, `http://localhost` and `http://127.0.0.1` schema and operation URLs are accepted so PontPay can run against a local custodial escrow (`http://localhost:3000/pontmore/escrow-http/v1`) and a local Cashu escrow (`http://127.0.0.1:8787`). Production still requires `https://`.
 
 ### Switching escrows at runtime
 
 1. Open **Escrows**
 2. Click **Connect** or **Switch** on a selectable descriptor
-3. PontPay fetches the schema and `GET /interface`, then stores the selection
+3. For a contract tag, PontPay fetches the schema, reads `servers[0].url`, calls `GET /interface`, then stores the selection. For no tag, it resolves the legacy schema endpoint.
 
 Switching changes the escrow used for **new** quotes, binds, funding, and payouts. An in-flight coordination stays bound to the descriptor revision pinned in its PIP-02 root.
 

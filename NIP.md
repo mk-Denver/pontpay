@@ -69,9 +69,9 @@ The kind 30361 content field MUST include:
 | `escrow_type` | string | `custodial_escrow`, `lightning_hold_invoice`, or `cashu_escrow` |
 | `networks` | string[] | Lowercase network identifiers (`lightning`, `bitcoin`, `cashu`) |
 | `expires_at` | number | Unix timestamp after which the descriptor cannot be selected |
-| `service` | object (optional) | `{ schema: { type, url } }` — schema pointer |
+| `service` | object (optional) | `{ schema: { type, url } }` — schema pointer. `service` MUST contain only `schema`. |
 
-Each value in `content.networks` also appears as a `t` tag: `pontmore-network:<network>`.
+Each value in `content.networks` also appears as a `t` tag: `pontmore-network:<network>`. A contract escrow also carries `["t", "pontmore-contract:pontmore/escrow-http@1"]`.
 
 ### Escrow Discovery
 
@@ -83,9 +83,9 @@ nostr.query([{ kinds: [30361], limit: 50 }]);
 
 Schema-only PIP-01 descriptors remain valid. PontPay connects to them through a legacy adapter that resolves `service.schema` and calls the previous HTTP operations. When a user connects to a discovered or configured escrow that advertises `pontmore/escrow-http@1`:
 
-1. PontPay validates the descriptor, required capabilities, and fetch-safety of `service.base_url` and `service.schema.url`
-2. Fetches and validates the OpenAPI document (`servers[0].url` must equal `service.base_url`)
-3. Fetches `GET /interface` and rejects a mismatch with the descriptor revision
+1. PontPay validates the descriptor and fetch-safety of `service.schema.url`. `service` must contain only `schema`, except descriptors saved by the earlier revision of this branch
+2. If the contract tag is present, fetches the OpenAPI document and takes the operation prefix from `servers[0].url`
+3. Fetches `GET /interface` and rejects an unsupported contract, auth method, or required capability. Unknown optional capabilities are ignored
 4. Stores the connection in localStorage
 5. Authenticates mutating and private reads with NIP-98 (kind 27235)
 6. Calls the baseline contract operations: quotes, quote retrieval, bind, status, actions, refund target, funding instructions, funding submit, settlement payout, recovery. If an escrow has not implemented `GET /quotes/{digest}` or `PUT .../refund-target` yet, PontPay falls back to the NIP-17 quote envelope and `PUT .../payout`

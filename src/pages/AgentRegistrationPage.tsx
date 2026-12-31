@@ -330,19 +330,6 @@ export default function AgentRegistrationPage() {
               <Separator />
 
               <div>
-                <Label htmlFor="serviceBaseUrl">Escrow HTTP base URL</Label>
-                <Input
-                  id="serviceBaseUrl"
-                  className="font-mono text-sm"
-                  placeholder="https://escrow.example/pontmore/escrow-http/v1"
-                  value={input.serviceBaseUrl ?? ''}
-                  onChange={(e) => handleField('serviceBaseUrl', e.target.value)}
-                />
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Advertises pontmore/escrow-http@1. No trailing slash. Clients call this prefix.
-                </p>
-              </div>
-              <div>
                 <Label htmlFor="schemaUrl">Service schema URL</Label>
                 <Input
                   id="schemaUrl"
@@ -351,25 +338,18 @@ export default function AgentRegistrationPage() {
                   value={input.serviceSchemaUrl ?? ''}
                   onChange={(e) => handleField('serviceSchemaUrl', e.target.value)}
                 />
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Descriptor content publishes only <code>service.schema</code>. Contract clients take the operation prefix from the OpenAPI <code>servers[0].url</code>.
+                </p>
               </div>
-              <div>
-                <Label htmlFor="requiredCaps">Required capabilities (comma-separated)</Label>
-                <Input
-                  id="requiredCaps"
-                  className="font-mono text-xs"
-                  value={(input.requiredCapabilities ?? []).join(',')}
-                  onChange={(e) => handleField('requiredCapabilities', e.target.value.split(',').map((v) => v.trim()).filter(Boolean))}
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={input.advertiseContract !== false}
+                  onChange={(e) => handleField('advertiseContract', e.target.checked)}
                 />
-              </div>
-              <div>
-                <Label htmlFor="optionalCaps">Optional capabilities (comma-separated)</Label>
-                <Input
-                  id="optionalCaps"
-                  className="font-mono text-xs"
-                  value={(input.optionalCapabilities ?? []).join(',')}
-                  onChange={(e) => handleField('optionalCapabilities', e.target.value.split(',').map((v) => v.trim()).filter(Boolean))}
-                />
-              </div>
+                Advertise <code>pontmore/escrow-http@1</code> with the contract tag
+              </label>
             </CardContent>
           </Card>
 
